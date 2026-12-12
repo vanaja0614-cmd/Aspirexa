@@ -516,77 +516,7 @@
   // ═══════════════════════════════════════════
   var courseSearchQuery = "";
   var courseSelectedCategory = "All";
-  var enrollmentQrModal = $("enrollment-qr-modal");
-  var enrollmentQrPreviousFocus = null;
-
-  function closeEnrollmentQr() {
-    if (!enrollmentQrModal) return;
-    enrollmentQrModal.classList.remove("is-open");
-    enrollmentQrModal.setAttribute("aria-hidden", "true");
-    document.body.classList.remove("enrollment-modal-open");
-    if (enrollmentQrPreviousFocus && enrollmentQrPreviousFocus.isConnected) {
-      enrollmentQrPreviousFocus.focus();
-    }
-  }
-
-  if (enrollmentQrModal) {
-    enrollmentQrModal.addEventListener("click", function (event) {
-      if (event.target === enrollmentQrModal || event.target.id === "enrollment-qr-close") {
-        closeEnrollmentQr();
-      }
-    });
-    document.addEventListener("keydown", function (event) {
-      if (!enrollmentQrModal.classList.contains("is-open")) return;
-      if (event.key === "Escape") {
-        closeEnrollmentQr();
-      } else if (event.key === "Tab") {
-        event.preventDefault();
-        $("enrollment-qr-close").focus();
-      }
-    });
-  }
-
-  function openEnrollmentQr(course) {
-    if (!S.user) {
-      toast("Please sign in first to enroll in courses");
-      location.hash = "course-detail?id=" + encodeURIComponent(course.id);
-      return;
-    }
-    if (!enrollmentQrModal) {
-      toast("The enrollment QR dialog is unavailable. Please refresh and try again.");
-      return;
-    }
-
-    var title = $("enrollment-qr-course");
-    var image = $("enrollment-qr-image");
-    var frame = $("enrollment-qr-frame");
-    var status = $("enrollment-qr-status");
-    var closeButton = $("enrollment-qr-close");
-    title.textContent = course.title;
-    frame.hidden = false;
-    image.hidden = false;
-    status.textContent = "";
-    status.classList.remove("error");
-    image.onload = function () {
-      status.textContent = "";
-      status.classList.remove("error");
-    };
-    image.onerror = function () {
-      image.hidden = true;
-      frame.hidden = true;
-      status.textContent = "The QR code image could not be displayed. Please close this dialog and try again.";
-      status.classList.add("error");
-    };
-    enrollmentQrPreviousFocus = document.activeElement;
-    enrollmentQrModal.classList.add("is-open");
-    enrollmentQrModal.setAttribute("aria-hidden", "false");
-    document.body.classList.add("enrollment-modal-open");
-    closeButton.focus();
-    if (image.complete) {
-      if (image.naturalWidth) image.onload();
-      else image.onerror();
-    }
-  }
+  var COURSE_ENROLLMENT_URL = "https://forms.gle/PZWxJQGUXpBsqfrk6";
 
   function completeCourseEnrollment(course) {
     if (!S.user || !course) return;
@@ -695,12 +625,11 @@
         '</div>' +
         '<div class="card-actions" style="padding:12px 20px 20px">' +
         '<a class="btn lb" href="#course-detail?id=' + encodeURIComponent(c.id) + '">View Details ↗</a>' +
-        '<button class="btn' + (isEnrolled ? " g" : "") + '" id="enroll-' + c.id + '">' +
+        '<a class="btn' + (isEnrolled ? " g" : "") + '" id="enroll-' + c.id + '" href="' + E(COURSE_ENROLLMENT_URL) + '" rel="noopener noreferrer">' +
         (isEnrolled ? "Enrolled ✓" : "Enroll Now") +
-        '</button>' +
+        '</a>' +
         '</div>';
 
-      d.querySelector('#enroll-' + c.id).onclick = function () { openEnrollmentQr(c); };
       grid.appendChild(d);
     });
 
@@ -821,9 +750,9 @@
       '</div>' +
 
       '<div class="row" style="margin-top:20px">' +
-      '<button class="btn' + (isEnrolled ? " g" : "") + '" id="detail-enroll-btn" style="padding:14px 34px;font-size:1.05rem">' +
+      '<a class="btn' + (isEnrolled ? " g" : "") + '" id="detail-enroll-btn" href="' + E(COURSE_ENROLLMENT_URL) + '" rel="noopener noreferrer" style="padding:14px 34px;font-size:1.05rem">' +
       (isEnrolled ? "Enrolled in Course ✓" : "Enroll in this Course 🚀") +
-      '</button>' +
+      '</a>' +
       '<a class="btn lb" href="https://chat.whatsapp.com/DncgRApLn1UIwHssRMZnFK" target="_blank" rel="noopener noreferrer">' +
       '💬 Join Course WhatsApp Group' +
       '</a>' +
@@ -887,11 +816,6 @@
       '</div>' +
       '</div>' +
       '</div>';
-
-    var enrollBtn = $("detail-enroll-btn");
-    if (enrollBtn) {
-      enrollBtn.onclick = function () { openEnrollmentQr(course); };
-    }
 
     addTilt();
     observeAll();
@@ -999,7 +923,7 @@
 
       d.innerHTML =
         '<div>' +
-        '<img class="course-thumb" src="' + rmImg + '" alt="' + E(k) + '" loading="lazy">' +
+        '<img class="course-thumb" src="' + rmImg + '" alt="' + E(k) + '" loading="eager" decoding="async" referrerpolicy="no-referrer">' +
         '<div style="display:flex;justify-content:space-between;align-items:center">' +
         '<span class="tech-tag" style="color:var(--b);border-color:var(--b)">Progress: ' + totalStars + ' / ' + (totalLvls * 3) + '</span>' +
         '</div>' +
@@ -1024,6 +948,14 @@
         (doneCount > 0 ? "Continue Level Map 🗺️" : "Open Level Map 🗺️") +
         '</a>' +
         '</div>';
+
+      var roadmapThumb = d.querySelector(".course-thumb");
+      if (roadmapThumb) {
+        roadmapThumb.addEventListener("error", function () {
+          if (roadmapThumb.src.indexOf("roadmap-fallback.svg") !== -1) return;
+          roadmapThumb.src = "assets/roadmap-fallback.svg";
+        });
+      }
 
       grid.appendChild(d);
     });

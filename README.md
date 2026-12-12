@@ -188,7 +188,7 @@ npm test
 - **Local Persistence**: Student accounts, course enrollments, solved problems, and test history are stored in the server's local `.data/cc_db.local.json` database. Course enrollment writes are authenticated and validated by the server.
 - **Student Authentication**: All website sections require a signed-in student session. Sessions persist for seven days; signing out clears the session and returns to the dedicated login page.
 - **Password Recovery**: Configure `RESEND_API_KEY`, a verified `RESEND_FROM_EMAIL`, and the public `APP_BASE_URL` in `.env` to send single-use password reset links. Reset links expire after 30 minutes. Password reset is unavailable until email delivery is configured.
-- **Course QR Code**: The supplied PNG is served from `assets/enrollment-qr.png`. Course enrollment status is written only through the authenticated server endpoint.
+- **Course Enrollment**: **Enroll Now** links to the course enrollment form at `https://forms.gle/PZWxJQGUXpBsqfrk6`. Authenticated in-app enrollment remains validated by the server endpoint.
 
 ---
 

@@ -1018,7 +1018,7 @@ test('Auth gate always renders a visible state instead of an empty welcome dialo
   assert.ok(/setTimeout\(function \(\) \{[\s\S]*?settleAuth\(null\)/.test(appJs), 'auth safety timeout missing');
   assert.ok(authCss.includes('.auth-checking'), 'auth checking style missing');
   // Cache-busted assets so the hardened gate is actually loaded.
-  assert.ok(html.includes('js/app.js?v=24'), 'app.js cache-bust not bumped');
+  assert.ok(html.includes('js/app.js?v=25'), 'app.js cache-bust not bumped');
   assert.ok(html.includes('css/auth-gate.css?v=7'), 'auth-gate.css cache-bust not bumped');
 });
 

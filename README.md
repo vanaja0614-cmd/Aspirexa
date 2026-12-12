@@ -12,7 +12,7 @@
 ## 🌟 Modules Included
 
 1. **Home**: Hero section featuring an interactive Three.js 3D character, dynamic stats counter, community links (WhatsApp, Instagram, Telegram), testimonials, and FAQs.
-2. **Courses Catalog & Detail View**: Live online courses with syllabus breakdown, hands-on capstone projects, and the supplied enrollment QR image in a responsive course popup.
+2. **Courses Catalog & Detail View**: Live online courses with syllabus breakdown, hands-on capstone projects, and a direct enrollment-form link.
 3. **Roadmaps**: Structured stage-by-stage learning roadmaps (e.g., Full Stack, Java Backend, Python, Data Science) with milestone checkboxes.
 4. **Notes**: Handwritten revision notes, AI summaries, and PDFs with categorical filters and download links.
 5. **Recordings**: Class recordings and technical masterclasses with direct video links.
@@ -160,7 +160,7 @@ aspirex-main/
 │   └── tests/
 │       └── interview.test.js   # Automated API & media cleanup lifecycle tests
 ├── frontend/
-│   ├── assets/                 # Logos, favicon, QR & study notes
+│   ├── assets/                 # Logos, favicon, roadmap & study notes
 │   ├── css/style.css           # Design system, studio, subtitles, waveform & responsive styles
 │   ├── js/
 │   │   ├── app.js              # SPA router, auth, configuration UI & dashboard

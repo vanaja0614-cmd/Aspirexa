@@ -14,9 +14,13 @@
    • Retry once on transient AbortError.
    • Track every stream we hand out and release it on page hide.
    • Map browser errors to clear, actionable instructions.
-   • Provide a small on-page "Mic check" panel with a live level
-     meter and permission state so candidates can verify the
-     microphone before/while starting an interview.
+   • Expose a small programmatic API (window.AspirexMic) for the
+     AI Interview module.
+
+   This file intentionally renders NO on-page UI and performs NO
+   microphone permission/device probing when the page loads. The
+   browser prompt must only appear when the AI Interview actually
+   asks for the microphone.
    ============================================================ */
 (function () {
   "use strict";
@@ -42,8 +46,8 @@
   var testSource = null;
   var testRaf = null;
 
-  function emit() {
-    var snapshot = {
+  function snapshot() {
+    return {
       supported: state.supported,
       secure: state.secure,
       permission: state.permission,
@@ -52,24 +56,19 @@
       testing: state.testing,
       level: state.level
     };
+  }
+
+  function emit() {
+    var current = snapshot();
     listeners.slice().forEach(function (fn) {
-      try { fn(snapshot); } catch (e) { /* listener errors must never break the app */ }
+      try { fn(current); } catch (e) { /* listener errors must never break the app */ }
     });
-    render();
   }
 
   function onState(fn) {
     if (typeof fn !== "function") return function () {};
     listeners.push(fn);
-    fn({
-      supported: state.supported,
-      secure: state.secure,
-      permission: state.permission,
-      devices: state.devices.slice(),
-      lastError: state.lastError,
-      testing: state.testing,
-      level: state.level
-    });
+    fn(snapshot());
     return function () {
       var i = listeners.indexOf(fn);
       if (i >= 0) listeners.splice(i, 1);
@@ -91,10 +90,10 @@
     var name = (err && err.name) || "";
     var msg = (err && err.message) || "";
     if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") {
-      return "Microphone access is blocked. Click the padlock / site-settings icon in Chrome or Edge's address bar, set Microphone to \"Allow\", then click Enable again.";
+      return "Microphone access is blocked. Click the padlock / site-settings icon in Chrome or Edge's address bar, set Microphone to \"Allow\", then start the interview again.";
     }
     if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-      return "No microphone was found. Connect a microphone or headset, then click Enable again.";
+      return "No microphone was found. Connect a microphone or headset, then start the interview again.";
     }
     if (name === "NotReadableError" || name === "TrackStartError") {
       return "The microphone is busy in another app or tab. Close the other app/tab that is using it, then retry.";
@@ -103,7 +102,7 @@
       return "The selected microphone does not support the requested settings. Try another device.";
     }
     if (name === "AbortError") {
-      return "The microphone request was interrupted. Click Enable again (only one AI Interview tab should be open).";
+      return "The microphone request was interrupted. Retry (only one AI Interview tab should be open).";
     }
     if (name === "TypeError" || /mediaDevices|getUserMedia/i.test(msg)) {
       return "Microphone access requires Chrome or Edge on https:// or http://localhost. Open the site at http://localhost:4000 (not a network IP address).";
@@ -173,9 +172,6 @@
         state.lastError = classify(err);
         if (state.lastError.name === "NotAllowedError" || state.lastError.name === "PermissionDeniedError") {
           state.permission = "denied";
-          openPanel(true);
-        } else if (state.permission !== "granted") {
-          openPanel(true);
         }
         emit();
         throw err;
@@ -193,7 +189,9 @@
     }
   }
 
-  /* ---------- permission + device helpers ---------- */
+  /* ---------- permission + device helpers ----------
+     Only called after the interview actually requests a stream (or when the
+     host calls AspirexMic.refresh()). Never invoked on page load. */
   function queryPermission() {
     if (navigator.permissions && navigator.permissions.query) {
       return navigator.permissions.query({ name: "microphone" }).then(function (status) {
@@ -294,7 +292,6 @@
     }).catch(function (err) {
       state.lastError = classify(err);
       state.testing = false;
-      openPanel(true);
       emit();
       throw err;
     });
@@ -314,119 +311,6 @@
     emit();
   }
 
-  /* ---------- small on-page UI ---------- */
-  var panel = null;
-  var fab = null;
-  var panelOpen = false;
-
-  function ensureUi() {
-    if (panel || !document.body) return;
-
-    var style = document.createElement("style");
-    style.id = "aspirex-mic-styles";
-    style.textContent = [
-      ".ax-mic-fab{position:fixed;right:18px;bottom:18px;z-index:9999;display:none;align-items:center;gap:8px;padding:10px 14px;border-radius:999px;border:1px solid rgba(124,92,255,.45);background:#111827;color:#fff;font:600 13px/1 'Plus Jakarta Sans',system-ui,sans-serif;cursor:pointer;box-shadow:0 12px 30px rgba(15,23,42,.35)}",
-      ".ax-mic-fab.is-visible{display:inline-flex}",
-      ".ax-mic-fab .dot{width:9px;height:9px;border-radius:50%;background:#f59e0b}",
-      ".ax-mic-fab[data-state='granted'] .dot{background:#10b981}",
-      ".ax-mic-fab[data-state='denied'] .dot{background:#ef4444}",
-      ".ax-mic-panel{position:fixed;right:18px;bottom:70px;z-index:10000;display:none;width:min(340px,calc(100vw - 36px));padding:14px;border-radius:16px;border:1px solid rgba(148,163,184,.35);background:#0f172a;color:#e2e8f0;font:500 13px/1.45 'Plus Jakarta Sans',system-ui,sans-serif;box-shadow:0 24px 60px rgba(2,6,23,.55)}",
-      ".ax-mic-panel.is-open{display:block}",
-      ".ax-mic-panel h4{display:flex;align-items:center;justify-content:space-between;margin:0 0 6px;font-size:13px;letter-spacing:.02em}",
-      ".ax-mic-panel p{margin:0 0 10px;color:#cbd5e1;font-size:12px}",
-      ".ax-mic-panel .row{display:flex;gap:8px;flex-wrap:wrap}",
-      ".ax-mic-panel button{border:1px solid rgba(148,163,184,.4);background:#1e293b;color:#f8fafc;border-radius:9px;padding:7px 11px;font:700 12px/1 inherit;cursor:pointer}",
-      ".ax-mic-panel button.primary{background:#6d5dfc;border-color:#6d5dfc}",
-      ".ax-mic-panel button.ghost{background:transparent}",
-      ".ax-mic-meter{height:8px;border-radius:999px;background:#1e293b;overflow:hidden;margin:2px 0 10px}",
-      ".ax-mic-meter i{display:block;height:100%;width:0;background:linear-gradient(90deg,#10b981,#22d3ee);transition:width .08s linear}",
-      ".ax-mic-help{display:none;margin-top:8px;padding:9px 10px;border-radius:9px;background:#1e293b;color:#cbd5e1;font-size:11.5px}",
-      ".ax-mic-help.is-open{display:block}",
-      ".ax-mic-help code{background:#0b1220;padding:0 4px;border-radius:4px;color:#e2e8f0}"
-    ].join("");
-    document.head.appendChild(style);
-
-    fab = document.createElement("button");
-    fab.type = "button";
-    fab.className = "ax-mic-fab";
-    fab.setAttribute("aria-label", "Check microphone");
-    fab.innerHTML = '<span class="dot"></span><span>Mic check</span>';
-    fab.addEventListener("click", function () { openPanel(!panelOpen); });
-    document.body.appendChild(fab);
-
-    panel = document.createElement("div");
-    panel.className = "ax-mic-panel";
-    panel.setAttribute("role", "dialog");
-    panel.setAttribute("aria-label", "Microphone check");
-    panel.innerHTML =
-      '<h4><span>🎙️ Microphone check</span><button type="button" class="ghost" data-mic-close aria-label="Close">✕</button></h4>' +
-      '<p data-mic-msg>Checking microphone permission…</p>' +
-      '<div class="ax-mic-meter"><i data-mic-fill></i></div>' +
-      '<div class="row">' +
-      '<button type="button" class="primary" data-mic-enable>Enable & test</button>' +
-      '<button type="button" data-mic-help-toggle>How to allow</button>' +
-      '</div>' +
-      '<div class="ax-mic-help" data-mic-help>' +
-      'Chrome / Edge: click the <b>padlock</b> or <b>site-settings</b> icon in the address bar → <b>Microphone</b> → <b>Allow</b> → reload. ' +
-      'Open the site on <code>http://localhost:4000</code> or an <code>https://</code> address — browsers block the microphone on plain network IPs.' +
-      '</div>';
-    document.body.appendChild(panel);
-
-    panel.querySelector("[data-mic-close]").addEventListener("click", function () { openPanel(false); });
-    panel.querySelector("[data-mic-enable]").addEventListener("click", function () {
-      if (state.testing) { stopTest(); return; }
-      startTest().then(function () {
-        if (fab) fab.dataset.state = "granted";
-      }).catch(function () {});
-    });
-    panel.querySelector("[data-mic-help-toggle]").addEventListener("click", function () {
-      var help = panel.querySelector("[data-mic-help]");
-      help.classList.toggle("is-open");
-    });
-
-    render();
-  }
-
-  function openPanel(open) {
-    ensureUi();
-    panelOpen = !!open;
-    if (panel) panel.classList.toggle("is-open", panelOpen);
-  }
-
-  function showFab() {
-    ensureUi();
-    if (!fab) return;
-    var onInterview = /^#?mockinterview/i.test(location.hash || "");
-    fab.classList.toggle("is-visible", onInterview);
-  }
-
-  function render() {
-    if (!fab) return;
-    fab.dataset.state = state.permission === "granted" ? "granted" : (state.permission === "denied" ? "denied" : "prompt");
-    var enabled = panel && panel.querySelector("[data-mic-enable]");
-    if (enabled) enabled.textContent = state.testing ? "Stop test" : "Enable & test";
-    var fill = panel && panel.querySelector("[data-mic-fill]");
-    if (fill) fill.style.width = (state.testing ? state.level : 0) + "%";
-    var msg = panel && panel.querySelector("[data-mic-msg]");
-    if (!msg) return;
-    if (!state.supported) {
-      msg.textContent = "This browser/page cannot access the microphone. Use Chrome or Edge on https:// or http://localhost.";
-    } else if (!state.secure) {
-      msg.textContent = "Microphone is blocked because the page is not secure. Open the site at http://localhost:4000 or over https://.";
-    } else if (state.lastError) {
-      msg.textContent = state.lastError.message;
-    } else if (state.permission === "denied") {
-      msg.textContent = "Microphone permission is denied. Use \"How to allow\" below, then click Enable again.";
-    } else if (state.testing) {
-      msg.textContent = "Listening… speak normally. Move the green bar with your voice.";
-    } else if (state.permission === "granted") {
-      msg.textContent = "Microphone is ready. You can start the AI interview.";
-    } else {
-      msg.textContent = "Click Enable & test to grant microphone access before starting the interview.";
-    }
-  }
-
-  /* ---------- lifecycle ---------- */
   function cleanup() {
     stopTest();
     stopTracked();
@@ -435,54 +319,30 @@
   state.supported = hasMediaDevices();
   state.secure = isSecure();
 
-  // Wrap even if unsupported, so we can surface a precise message.
+  // Wrap even if unsupported, so callers get a precise message later.
   installGateway();
   state.supported = hasMediaDevices();
 
-  function boot() {
-    ensureUi();
-    showFab();
-    if (!state.supported || !state.secure) openPanel(true);
-    refreshPermission().catch(function () {});
-  }
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", boot);
-  } else {
-    boot();
-  }
-
-  window.addEventListener("hashchange", showFab);
+  // No boot-time UI, permission query, or device enumeration. Listening for
+  // hide/unload only releases streams that the interview already acquired.
   window.addEventListener("pagehide", cleanup);
   window.addEventListener("beforeunload", cleanup);
   document.addEventListener("visibilitychange", function () {
-    if (document.hidden) {
-      stopTest();
-    } else {
-      refreshPermission().catch(function () {});
-    }
+    if (document.hidden) stopTest();
   });
 
   window.AspirexMic = {
     __installed: true,
     isSupported: function () { return state.supported && state.secure; },
-    getState: function () {
-      return {
-        supported: state.supported,
-        secure: state.secure,
-        permission: state.permission,
-        devices: state.devices.slice(),
-        lastError: state.lastError,
-        testing: state.testing,
-        level: state.level
-      };
-    },
+    getState: snapshot,
     onState: onState,
     refresh: refreshPermission,
     request: requestMic,
     startTest: startTest,
     stopTest: stopTest,
-    openPanel: openPanel,
+    // Retained for backwards compatibility with older interview bundles.
+    // It intentionally renders nothing now that the floating widget is gone.
+    openPanel: function () {},
     describeError: function (err) { return errorMessage(err); },
     cleanup: cleanup
   };

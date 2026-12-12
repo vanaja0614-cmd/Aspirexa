@@ -147,6 +147,13 @@ test('production server blocks path traversal, dotfiles, Git, .env, .data, symli
   fs.mkdirSync(path.join(root, '.data'));
   fs.writeFileSync(path.join(root, '.data', 'cc_db.local.json'), '{"secret":true}');
   fs.writeFileSync(path.join(root, 'public.txt'), 'safe');
+  // Server code and package metadata live beside the browser bundle in the real
+  // deployment and must never be downloadable.
+  fs.writeFileSync(path.join(root, 'production-server.js'), 'SERVER_SOURCE_MARKER');
+  fs.writeFileSync(path.join(root, 'dev-server.js'), 'DEV_SOURCE_MARKER');
+  fs.writeFileSync(path.join(root, 'server.js'), 'BACKEND_SOURCE_MARKER');
+  fs.writeFileSync(path.join(root, 'package.json'), '{"name":"PACKAGE_MARKER"}');
+  fs.writeFileSync(path.join(root, 'package-lock.json'), '{"lockfileVersion":"LOCK_MARKER"}');
 
   // A symlink inside the served root cannot escape to files outside it.
   const outside = path.join(temp, 'outside.txt');
@@ -176,6 +183,16 @@ test('production server blocks path traversal, dotfiles, Git, .env, .data, symli
     '/.data/cc_db.local.json',
     '/.data%2Fcc_db.local.json',
     '/%2Edata/cc_db.local.json',
+    '/production-server.js',
+    '/dev-server.js',
+    '/server.js',
+    '/package.json',
+    '/package-lock.json',
+    '/production-server%2Ejs',
+    '/dev-server%2Ejs',
+    '/package%2Ejson',
+    '/%70ackage.json',
+    '/./production-server.js',
     '/link.txt'
   ];
 
@@ -185,6 +202,9 @@ test('production server blocks path traversal, dotfiles, Git, .env, .data, symli
     assert.ok(!res.body.includes('SECRET=do-not-serve'));
     assert.ok(!res.body.includes('"secret":true'));
     assert.ok(!res.body.includes('outside'));
+    assert.ok(!res.body.includes('_SOURCE_MARKER'));
+    assert.ok(!res.body.includes('PACKAGE_MARKER'));
+    assert.ok(!res.body.includes('LOCK_MARKER'));
   }
 
   const safe = await request(base + '/public.txt');
@@ -205,7 +225,7 @@ test('production server rejects unsafe backend URLs and does not expose embedded
   assert.throws(() => createProductionServer({ backendUrl: 'not a url' }));
 });
 
-test('proxy preserves method, path, query, streaming body, cookies, auth, forwarded headers, response cookies, and content', async t => {
+test('proxy preserves method, path, query, streaming body, cookies and auth while discarding spoofed forwarding headers', async t => {
   const seen = [];
   const upstream = http.createServer((req, res) => {
     const chunks = [];
@@ -241,9 +261,12 @@ test('proxy preserves method, path, query, streaming body, cookies, auth, forwar
         Authorization: 'Bearer test-token',
         'X-Custom-Header': 'custom-value',
         'X-Forwarded-Proto': 'https',
-        'X-Forwarded-Host': 'app.example.com',
+        'X-Forwarded-Host': 'evil.example.com',
         'X-Forwarded-For': '203.0.113.10',
-        'X-Real-IP': '203.0.113.10'
+        'X-Forwarded-Port': '4443',
+        'X-Forwarded-Prefix': '/spoof',
+        'X-Real-IP': '203.0.113.10',
+        Forwarded: 'for=203.0.113.10;host=evil.example.com;proto=https'
       }
     },
     ['{"hello":', '"world"}']
@@ -264,12 +287,53 @@ test('proxy preserves method, path, query, streaming body, cookies, auth, forwar
   assert.equal(forwarded.headers.cookie, 'cc_session=abc; ax_admin_session=def');
   assert.equal(forwarded.headers.authorization, 'Bearer test-token');
   assert.equal(forwarded.headers['x-custom-header'], 'custom-value');
-  assert.equal(forwarded.headers['x-forwarded-proto'], 'https');
-  assert.equal(forwarded.headers['x-forwarded-host'], 'app.example.com');
-  assert.equal(forwarded.headers['x-real-ip'], '203.0.113.10');
-  assert.ok(String(forwarded.headers['x-forwarded-for']).includes('203.0.113.10'));
   assert.equal(forwarded.headers.host, new URL(backendBase).host);
-  assert.ok(!forwarded.headers.host.includes('app.example.com'));
+  assert.ok(!forwarded.headers.host.includes('evil.example.com'));
+
+  // The browser's forwarding headers are overwritten, not appended to.
+  assert.equal(forwarded.headers['x-forwarded-for'], '127.0.0.1');
+  assert.equal(forwarded.headers['x-real-ip'], '127.0.0.1');
+  assert.equal(forwarded.headers['x-forwarded-proto'], 'http');
+  assert.equal(forwarded.headers['x-forwarded-host'], undefined);
+  assert.equal(forwarded.headers['x-forwarded-port'], undefined);
+  assert.equal(forwarded.headers['x-forwarded-prefix'], undefined);
+  assert.equal(forwarded.headers.forwarded, undefined);
+});
+
+test('trusted proxy hops accept only the verified client address and ignore client-supplied entries', async t => {
+  let seenHeaders = null;
+  const upstream = http.createServer((req, res) => {
+    seenHeaders = req.headers;
+    res.end('ok');
+  });
+  const backendBase = await listen(upstream);
+  t.after(() => close(upstream));
+
+  const server = createProductionServer({
+    frontendDir: FRONTEND_DIR,
+    backendUrl: backendBase,
+    trustedProxyHops: 1,
+    publicOrigin: 'https://aspirexa.example'
+  });
+  const base = await listen(server);
+  t.after(() => close(server));
+
+  await request(base + '/api/health', {
+    headers: {
+      // The browser tries to inject its own address first. With one trusted
+      // proxy, the right-most value is the verified client.
+      'X-Forwarded-For': '6.6.6.6, 198.51.100.7',
+      'X-Real-IP': '6.6.6.6',
+      'X-Forwarded-Host': 'evil.example',
+      'X-Forwarded-Proto': 'http'
+    }
+  });
+
+  assert.equal(seenHeaders['x-forwarded-for'], '198.51.100.7');
+  assert.equal(seenHeaders['x-real-ip'], '198.51.100.7');
+  assert.equal(seenHeaders['x-forwarded-proto'], 'https');
+  assert.equal(seenHeaders['x-forwarded-host'], 'aspirexa.example');
+  assert.equal(seenHeaders['x-forwarded-port'], '443');
 });
 
 test('uploads are proxied with streaming bodies, query strings, paths, cookies, and response status', async t => {

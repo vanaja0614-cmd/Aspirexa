@@ -9,6 +9,7 @@
 
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
@@ -77,6 +78,16 @@ const RESPONSE_HOP_BY_HOP = new Set([
   'upgrade'
 ]);
 const PROXY_ONLY_PREFIXES = ['/api', '/uploads'];
+// Server code and package metadata are not public static assets. Blocking them
+// keeps implementation details out of reach even though they live beside the
+// browser bundle.
+const STATIC_DENYLIST = new Set([
+  'production-server.js',
+  'dev-server.js',
+  'server.js',
+  'package.json',
+  'package-lock.json'
+]);
 
 function applySecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -132,6 +143,75 @@ function firstForwardedValue(value) {
   if (!value) return '';
   const first = Array.isArray(value) ? value[0] : value;
   return String(first).split(',')[0].trim();
+}
+
+// Every browser-supplied forwarding header is discarded at this boundary. Only
+// a client address derived from the actual socket (or, when explicitly
+// configured, a verified number of trusted upstream proxies) is forwarded.
+const FORWARDED_HEADERS = [
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-forwarded-port',
+  'x-forwarded-prefix',
+  'x-real-ip',
+  'x-client-ip',
+  'x-original-forwarded-for',
+  'true-client-ip',
+  'cf-connecting-ip'
+];
+
+function normalizeForwardedIp(value) {
+  let ip = firstForwardedValue(value).replace(/^\[|\]$/g, '');
+  if (ip.toLowerCase().startsWith('::ffff:')) ip = ip.slice(7);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(ip)) ip = ip.split(':')[0];
+  return net.isIP(ip) ? ip : '';
+}
+
+function socketClientIp(req) {
+  let ip = String(req.socket && req.socket.remoteAddress || '');
+  if (ip.toLowerCase().startsWith('::ffff:')) ip = ip.slice(7);
+  return net.isIP(ip) ? ip : '';
+}
+
+function normalizeTrustedProxyHops(value) {
+  const hops = Number(value);
+  if (!Number.isFinite(hops) || hops < 1) return 0;
+  return Math.min(10, Math.floor(hops));
+}
+
+// trustedProxyHops counts proxies between the real client and this server.
+// With the default of 0 the socket peer is the client and every forwarded
+// header is ignored, so a browser cannot choose its own rate-limit identity.
+function forwardedClientIp(req, trustedProxyHops) {
+  const remote = socketClientIp(req);
+  if (trustedProxyHops < 1) return remote;
+  const chain = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map(part => normalizeForwardedIp(part))
+    .filter(Boolean);
+  if (chain.length >= trustedProxyHops) return chain[chain.length - trustedProxyHops];
+  if (chain.length) return chain[0];
+  return normalizeForwardedIp(req.headers['x-real-ip']) || remote;
+}
+
+function normalizePublicOrigin(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  return {
+    protocol: parsed.protocol.replace(':', ''),
+    host: parsed.host,
+    port: parsed.port || (parsed.protocol === 'https:' ? '443' : '80')
+  };
 }
 
 function normalizeBackendUrl(value) {
@@ -255,7 +335,8 @@ async function serveFile(req, res, filePath, frontendDir) {
   }
 }
 
-function sanitizeRequestHeaders(req, targetUrl) {
+function sanitizeRequestHeaders(req, targetUrl, options) {
+  const opts = options || {};
   const headers = { ...req.headers };
   const drop = new Set(REQUEST_HOP_BY_HOP);
   for (const token of connectionTokens(headers.connection)) drop.add(token);
@@ -263,21 +344,28 @@ function sanitizeRequestHeaders(req, targetUrl) {
     if (drop.has(key.toLowerCase())) delete headers[key];
   }
 
+  // Never relay browser-provided forwarding information. The backend derives
+  // rate-limit identities (and, in legacy code, URLs) from these headers.
+  for (const name of FORWARDED_HEADERS) delete headers[name];
+
   headers.host = targetUrl.host;
 
-  const remoteAddress = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '';
-  const incomingForwardedFor = headers['x-forwarded-for'] ? String(headers['x-forwarded-for']) : '';
-  if (incomingForwardedFor && remoteAddress) headers['x-forwarded-for'] = incomingForwardedFor + ', ' + remoteAddress;
-  else if (!incomingForwardedFor && remoteAddress) headers['x-forwarded-for'] = remoteAddress;
+  const clientIp = forwardedClientIp(req, opts.trustedProxyHops || 0);
+  if (clientIp) {
+    headers['x-forwarded-for'] = clientIp;
+    headers['x-real-ip'] = clientIp;
+  }
 
-  headers['x-forwarded-proto'] = firstForwardedValue(headers['x-forwarded-proto']) ||
-    (req.socket && req.socket.encrypted ? 'https' : 'http');
-  headers['x-forwarded-host'] = firstForwardedValue(headers['x-forwarded-host']) ||
-    req.headers.host ||
-    '';
-  headers['x-forwarded-port'] = firstForwardedValue(headers['x-forwarded-port']) || '';
-  headers['x-real-ip'] = firstForwardedValue(headers['x-real-ip']) || remoteAddress;
-  headers['x-forwarded-prefix'] = firstForwardedValue(headers['x-forwarded-prefix']) || '';
+  const publicOrigin = opts.publicOrigin || null;
+  if (publicOrigin) {
+    headers['x-forwarded-proto'] = publicOrigin.protocol;
+    headers['x-forwarded-host'] = publicOrigin.host;
+    headers['x-forwarded-port'] = publicOrigin.port;
+  } else {
+    headers['x-forwarded-proto'] = req.socket && req.socket.encrypted ? 'https' : 'http';
+    delete headers['x-forwarded-host'];
+    delete headers['x-forwarded-port'];
+  }
 
   // If the client did not send Content-Length, Node will use chunked streaming.
   // If Transfer-Encoding was removed, never send both length + transfer-encoding.
@@ -303,7 +391,7 @@ function sanitizeResponseHeaders(upRes) {
   return headers;
 }
 
-function proxyRequest(req, res, incomingUrl, backendUrl, upstreamTimeoutMs) {
+function proxyRequest(req, res, incomingUrl, backendUrl, upstreamTimeoutMs, proxyOptions) {
   // `incomingUrl` is parsed against a harmless local base. Reject absolute
   // request targets explicitly so nothing can override the backend origin.
   if (rejectAbsoluteRequestTarget(req.url || '/')) return sendBadRequest(res);
@@ -322,7 +410,7 @@ function proxyRequest(req, res, incomingUrl, backendUrl, upstreamTimeoutMs) {
   if (!matchProxyPath(incomingUrl.pathname)) return sendNotFound(res);
   if (rawReqUrl.includes('\0')) return sendBadRequest(res);
 
-  const headers = sanitizeRequestHeaders(req, targetUrl);
+  const headers = sanitizeRequestHeaders(req, targetUrl, proxyOptions || {});
   const transport = targetUrl.protocol === 'https:' ? https : http;
   let upstream;
 
@@ -379,9 +467,15 @@ function createProductionServer(options = {}) {
   const frontendDir = path.resolve(options.frontendDir || FRONTEND_DIR);
   const backendUrl = normalizeBackendUrl(options.backendUrl || process.env.BACKEND_URL || DEFAULT_BACKEND_URL);
   const upstreamTimeoutMs = normalizeTimeout(options.upstreamTimeoutMs || process.env.UPSTREAM_TIMEOUT_MS || DEFAULT_UPSTREAM_TIMEOUT_MS);
+  const trustedProxyHops = normalizeTrustedProxyHops(
+    options.trustedProxyHops !== undefined ? options.trustedProxyHops : process.env.TRUSTED_PROXY_HOPS
+  );
+  const publicOrigin = normalizePublicOrigin(
+    options.publicOrigin || process.env.PUBLIC_ORIGIN || process.env.APP_BASE_URL || ''
+  );
 
   const server = http.createServer((req, res) => {
-    handleRequest(req, res, { frontendDir, backendUrl, upstreamTimeoutMs }).catch(() => {
+    handleRequest(req, res, { frontendDir, backendUrl, upstreamTimeoutMs, trustedProxyHops, publicOrigin }).catch(() => {
       if (!res.headersSent) sendJson(res, 500, { success: false, error: 'Internal server error' });
       else res.end();
     });
@@ -409,7 +503,10 @@ async function handleRequest(req, res, config) {
 
   // API + uploads are streaming reverse-proxied before static parsing.
   if (matchProxyPath(incomingUrl.pathname)) {
-    return proxyRequest(req, res, incomingUrl, config.backendUrl, config.upstreamTimeoutMs);
+    return proxyRequest(req, res, incomingUrl, config.backendUrl, config.upstreamTimeoutMs, {
+      trustedProxyHops: config.trustedProxyHops,
+      publicOrigin: config.publicOrigin
+    });
   }
 
   if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { success: false, error: 'Method not allowed' });
@@ -423,6 +520,9 @@ async function handleRequest(req, res, config) {
   if (resolved.error === 'bad') return sendBadRequest(res);
   if (resolved.error === 'forbidden') return sendForbidden(res);
   if (resolved.error) return sendNotFound(res);
+
+  const requestedBase = path.basename(resolved.decodedPathname || pathname).toLowerCase();
+  if (STATIC_DENYLIST.has(requestedBase)) return sendNotFound(res);
 
   if (await serveFile(req, res, resolved.filePath, config.frontendDir)) return;
 
@@ -489,6 +589,11 @@ if (require.main === module) {
 module.exports = {
   createProductionServer,
   createGracefulShutdown,
+  sanitizeRequestHeaders,
+  sanitizeResponseHeaders,
+  forwardedClientIp,
+  normalizeTrustedProxyHops,
+  normalizePublicOrigin,
   FRONTEND_DIR,
   DEFAULT_BACKEND_URL,
   MIME_TYPES

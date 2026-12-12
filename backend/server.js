@@ -1,5 +1,6 @@
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -7,13 +8,13 @@ const zlib = require('zlib');
 const interviewAgent = require('./interview-agent');
 const interviewModels = require('./interview-models');
 const supabaseStore = require('./supabase');
+const { redactSecrets, redactError } = require('./redaction');
+const { createLimiters } = require('./rate-limit');
 
 const ROOT = path.resolve(__dirname, '..');
 const FRONTEND_DIR = path.join(ROOT, 'frontend');
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.join(ROOT, '.data');
-const DB_PATH = process.env.ASPIREX_DB_PATH ? path.resolve(process.env.ASPIREX_DB_PATH) : path.join(DATA_DIR, 'cc_db.local.json');
-const DB_DIR = path.dirname(DB_PATH);
 const COURSE_IDS = new Set([
   'programming-fundamentals',
   'python-and-java',
@@ -39,6 +40,10 @@ const COURSE_IDS = new Set([
 // ── Safe Environment Loading (Never exposed to client) ──
 function loadEnv() {
   const env = Object.assign({}, process.env);
+  // Tests run in isolated child processes and must never load a developer's
+  // real .env file, which may contain live provider credentials. Node sets
+  // NODE_TEST_CONTEXT for each test child (node --test).
+  if (process.env.NODE_TEST_CONTEXT) return env;
   const envPath = path.join(ROOT, '.env');
   if (fs.existsSync(envPath)) {
     const envContent = fs.readFileSync(envPath, 'utf8');
@@ -59,6 +64,25 @@ function loadEnv() {
 }
 
 const ENV = loadEnv();
+// Resolve the JSON store after the root .env is loaded so a container or a
+// local `.env` can point ASPIREX_DB_PATH at a persistent volume. Real process
+// environment values win over `.env` (see loadEnv).
+const DB_PATH = ENV.ASPIREX_DB_PATH
+  ? path.resolve(String(ENV.ASPIREX_DB_PATH).trim())
+  : path.join(DATA_DIR, 'cc_db.local.json');
+const DB_DIR = path.dirname(DB_PATH);
+
+// A configured session secret is authoritative (it must win over a secret that
+// was previously auto-generated into the JSON store) and must be strong enough.
+// The value is never logged or returned.
+const CONFIGURED_SESSION_SECRET = String(ENV.SESSION_SECRET || '').trim();
+if (CONFIGURED_SESSION_SECRET && CONFIGURED_SESSION_SECRET.length < 32) {
+  throw new Error('SESSION_SECRET must be at least 32 characters. Generate one with: node -e "console.log(require(\'crypto\').randomBytes(48).toString(\'base64url\'))"');
+}
+if (!CONFIGURED_SESSION_SECRET && ENV.NODE_ENV === 'production') {
+  console.warn('SESSION_SECRET is not configured; a generated per-database secret will be used. Set SESSION_SECRET in production for stable sessions.');
+}
+
 const GEMINI_API_KEY = (ENV.GEMINI_API_KEY || '').trim();
 const SARVAM_API_KEY = (ENV.SARVAM_API_KEY || '').trim();
 const ADMIN_USERNAME = String(ENV.ADMIN_USERNAME || '').trim();
@@ -68,7 +92,146 @@ const GOOGLE_CLIENT_SECRET = String(ENV.GOOGLE_CLIENT_SECRET || '').trim();
 const GOOGLE_OAUTH_REDIRECT = String(ENV.GOOGLE_OAUTH_REDIRECT || '').trim();
 const UPLOADS_DIR = path.join(__dirname, 'uploads');
 if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-const adminLoginAttempts = new Map();
+const UPLOADS_ROOT = path.resolve(UPLOADS_DIR);
+const MAX_UPLOAD_BYTES = Math.max(1024, Number(ENV.MAX_UPLOAD_BYTES) || 20 * 1024 * 1024);
+// Number of trusted reverse proxies in front of this backend. Zero (the safe
+// local default) means forwarded headers are ignored entirely. In production
+// this must be verified against the real ingress before being raised, otherwise
+// per-IP rate limiting keys on the proxy address.
+const TRUSTED_PROXY_HOPS = Math.max(0, Math.min(10, Math.floor(Number(ENV.TRUSTED_PROXY_HOPS) || 0)));
+
+// ── Upload validation helpers ──
+// The browser's `File.type` and the filename extension are both attacker
+// controlled, so the decoded bytes themselves decide whether a file is allowed.
+const UPLOAD_RULES = {
+  '.pdf': ['pdf'],
+  '.png': ['png'],
+  '.jpg': ['jpeg'],
+  '.jpeg': ['jpeg'],
+  '.webp': ['webp'],
+  '.mp4': ['mp4'],
+  '.webm': ['webm'],
+  '.txt': ['text'],
+  '.doc': ['ole'],
+  '.docx': ['zip']
+};
+
+const UPLOAD_MIME = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.txt': 'text/plain',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+};
+
+function looksLikeText(buf) {
+  if (!buf || !buf.length) return false;
+  const sample = buf.subarray(0, Math.min(buf.length, 4096));
+  for (let i = 0; i < sample.length; i += 1) {
+    const byte = sample[i];
+    if (byte === 0) return false;
+    // Reject C0 control characters other than tab, newline, carriage return.
+    if (byte < 0x09 || (byte > 0x0d && byte < 0x20)) return false;
+  }
+  return true;
+}
+
+function uploadKindFromBuffer(buf) {
+  if (!buf || !buf.length) return '';
+  const startsWith = bytes => bytes.every((byte, index) => buf[index] === byte);
+  if (buf.length >= 5 && buf.toString('ascii', 0, 5) === '%PDF-') return 'pdf';
+  if (startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'png';
+  if (startsWith([0xff, 0xd8, 0xff])) return 'jpeg';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'webp';
+  if (buf.length >= 12 && buf.toString('ascii', 4, 8) === 'ftyp') return 'mp4';
+  if (startsWith([0x1a, 0x45, 0xdf, 0xa3])) return 'webm';
+  if (startsWith([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])) return 'ole';
+  if (startsWith([0x50, 0x4b, 0x03, 0x04])) return 'zip';
+  if (looksLikeText(buf)) return 'text';
+  return '';
+}
+
+function collectUploadReferences(value, out, depth) {
+  if (value == null || depth > 8) return;
+  if (typeof value === 'string') {
+    const marker = '/uploads/';
+    const index = value.toLowerCase().indexOf(marker);
+    if (index >= 0) {
+      let name = value.slice(index + marker.length).split(/[?#]/)[0];
+      try {
+        name = decodeURIComponent(name);
+      } catch (e) {
+        return;
+      }
+      name = path.basename(name);
+      if (name) out.add(name);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach(item => collectUploadReferences(item, out, depth + 1));
+    return;
+  }
+  if (typeof value === 'object') {
+    if (value.visibility && value.visibility !== 'public') return;
+    Object.keys(value).forEach(key => collectUploadReferences(value[key], out, depth + 1));
+  }
+}
+
+// Only files referenced by published public content are served. Unreferenced
+// files (stray admin docs, aborted uploads, private candidate material) are
+// invisible even if the caller guesses the name.
+function publishedUploadNames(db) {
+  const names = new Set();
+  ['courses', 'roadmaps', 'recordings', 'notes'].forEach(key => {
+    const items = Array.isArray(db[key]) ? db[key] : [];
+    items.forEach(item => {
+      if (!item || !item.published) return;
+      collectUploadReferences(item, names, 0);
+    });
+  });
+  return names;
+}
+
+function resolvePublicUploadPath(name) {
+  const rootReal = fs.realpathSync(UPLOADS_ROOT);
+  const candidate = path.join(rootReal, name);
+  let stat;
+  try {
+    stat = fs.lstatSync(candidate);
+  } catch (e) {
+    return '';
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) return '';
+  let realPath;
+  try {
+    realPath = fs.realpathSync(candidate);
+  } catch (e) {
+    return '';
+  }
+  const relative = path.relative(rootReal, realPath);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative) || relative.includes(path.sep)) return '';
+  return realPath;
+}
+
+
+// Server-side revocation counters. Tokens carry the version that was current
+// when they were issued; logout increments the counter so previously issued
+// cookies stop authenticating. Tokens issued before this existed have no
+// version and are treated as version 0, which keeps them valid until the first
+// logout for that account.
+function getAdminSessionVersion(db) {
+  return Number.isInteger(db && db.adminSessionVersion) ? db.adminSessionVersion : 0;
+}
+
+function getUserSessionVersion(user) {
+  return user && Number.isInteger(user.sessionVersion) ? user.sessionVersion : 0;
+}
 
 function getAuthenticatedAdmin(req, db) {
   const cookies = parseCookies(req);
@@ -76,6 +239,7 @@ function getAuthenticatedAdmin(req, db) {
   if (!token) return null;
   const payload = verifyToken(token, db.secret);
   if (!payload || payload.role !== 'admin' || !payload.username) return null;
+  if (Number(payload.av || 0) !== getAdminSessionVersion(db)) return null;
   return { username: payload.username, role: 'admin' };
 }
 const RESEND_API_KEY = (ENV.RESEND_API_KEY || '').trim();
@@ -85,7 +249,15 @@ const APP_BASE_URL = (ENV.APP_BASE_URL || '').trim().replace(/\/+$/, '');
 // https origin; local development keeps plain-HTTP cookies working.
 const COOKIE_SECURE = /^https:\/\//i.test(APP_BASE_URL) ? '; Secure' : '';
 const supabase = supabaseStore.createStore(ENV);
-const passwordResetRequests = new Map();
+// Values that must never appear in a log line or an API error body.
+const SECRET_VALUES = [
+  GEMINI_API_KEY,
+  SARVAM_API_KEY,
+  ADMIN_PASSWORD,
+  GOOGLE_CLIENT_SECRET,
+  RESEND_API_KEY
+].filter(value => value && value.length >= 6);
+const rateLimiters = createLimiters(ENV);
 const GEMINI_MODELS = [
   (ENV.GEMINI_MODEL || '').trim() || 'gemini-2.5-flash',
   'gemini-3.5-flash-lite',
@@ -110,14 +282,15 @@ function ensureDb() {
   }
   if (!fs.existsSync(DB_PATH)) {
     const initial = {
-      secret: ENV.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
+      secret: CONFIGURED_SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
       users: {},
       interviews: [],
       interviewSessions: {},
       interviewQuestions: {},
       candidateResponses: {},
       evaluationScores: {},
-      interviewReports: {}
+      interviewReports: {},
+      oauthStates: {}
     };
     fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2), 'utf8');
     return initial;
@@ -135,8 +308,13 @@ function ensureDb() {
   }
 
   let changed = false;
-  if (typeof parsed.secret !== 'string' || !parsed.secret.trim()) {
-    parsed.secret = ENV.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+  // A configured SESSION_SECRET always wins, so enabling it on an existing
+  // deployment actually takes effect. Without it, keep the persisted secret or
+  // generate a new 32-byte secret exactly once.
+  const persistedSecret = typeof parsed.secret === 'string' ? parsed.secret.trim() : '';
+  const desiredSecret = CONFIGURED_SESSION_SECRET || persistedSecret || crypto.randomBytes(32).toString('hex');
+  if (parsed.secret !== desiredSecret) {
+    parsed.secret = desiredSecret;
     changed = true;
   }
   if (!Object.prototype.hasOwnProperty.call(parsed, 'users')) {
@@ -153,6 +331,10 @@ function ensureDb() {
   }
   if (!Object.prototype.hasOwnProperty.call(parsed, 'interviewSessions') || !parsed.interviewSessions || typeof parsed.interviewSessions !== 'object' || Array.isArray(parsed.interviewSessions)) {
     parsed.interviewSessions = {};
+    changed = true;
+  }
+  if (!Object.prototype.hasOwnProperty.call(parsed, 'oauthStates') || !parsed.oauthStates || typeof parsed.oauthStates !== 'object' || Array.isArray(parsed.oauthStates)) {
+    parsed.oauthStates = {};
     changed = true;
   }
   if (interviewModels.ensureInterviewCollections(parsed)) {
@@ -188,6 +370,14 @@ function verifyPassword(password, salt, expectedHash) {
   return crypto.timingSafeEqual(computed, expectedBuf);
 }
 
+function safeTextEqual(a, b) {
+  // Hash both inputs first so the buffers are always the same length; the
+  // comparison then runs in constant time without leaking either length.
+  const left = crypto.createHash('sha256').update(String(a), 'utf8').digest();
+  const right = crypto.createHash('sha256').update(String(b), 'utf8').digest();
+  return crypto.timingSafeEqual(left, right);
+}
+
 function signToken(payload, secret) {
   const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', secret).update(data).digest('base64url');
@@ -212,6 +402,14 @@ function verifyToken(token, secret) {
   }
 }
 
+function signStudentSession(user, db) {
+  return signToken({
+    uid: user.id,
+    sv: getUserSessionVersion(user),
+    exp: Date.now() + 7 * 24 * 60 * 60 * 1000
+  }, db.secret);
+}
+
 function parseCookies(req) {
   const header = req.headers.cookie || '';
   const cookies = {};
@@ -220,7 +418,11 @@ function parseCookies(req) {
     if (idx > 0) {
       const k = pair.slice(0, idx).trim();
       const v = pair.slice(idx + 1).trim();
-      cookies[k] = decodeURIComponent(v);
+      try {
+        cookies[k] = decodeURIComponent(v);
+      } catch (e) {
+        cookies[k] = v;
+      }
     }
   });
   return cookies;
@@ -233,7 +435,10 @@ function getAuthenticatedUser(req, db) {
   const payload = verifyToken(token, db.secret);
   if (!payload || !payload.uid) return null;
   const user = db.users[payload.uid];
-  return user || null;
+  if (!user) return null;
+  // Reject cookies issued before the account's last logout/password reset.
+  if (Number(payload.sv || 0) !== getUserSessionVersion(user)) return null;
+  return user;
 }
 
 function sanitizeUser(user) {
@@ -308,18 +513,25 @@ async function linkLocalAccountToSupabase(db, user, password) {
       user.supabaseSyncPending = true;
       return;
     }
-    console.error('Supabase link failed for', user.email, '-', created.message || created.reason);
+    console.error('Supabase link failed for', user.email, '-', safeProviderMessage(created.message || created.reason));
   } catch (error) {
-    console.error('Supabase link error for', user.email, '-', error.message);
+    console.error('Supabase link error for', user.email, '-', safeProviderMessage(error.message));
   }
 }
 
+function appendSetCookie(res, cookie) {
+  const existing = res.getHeader('Set-Cookie');
+  if (!existing) res.setHeader('Set-Cookie', [cookie]);
+  else if (Array.isArray(existing)) res.setHeader('Set-Cookie', existing.concat(cookie));
+  else res.setHeader('Set-Cookie', [existing, cookie]);
+}
+
 function setSessionCookie(res, token) {
-  res.setHeader('Set-Cookie', `cc_session=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax${COOKIE_SECURE}; Max-Age=604800`);
+  appendSetCookie(res, `cc_session=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax${COOKIE_SECURE}; Max-Age=604800`);
 }
 
 function clearSessionCookie(res) {
-  res.setHeader('Set-Cookie', `cc_session=; HttpOnly; Path=/; SameSite=Lax${COOKIE_SECURE}; Max-Age=0`);
+  appendSetCookie(res, `cc_session=; HttpOnly; Path=/; SameSite=Lax${COOKIE_SECURE}; Max-Age=0`);
 }
 
 function sendPasswordResetEmail(to, resetUrl) {
@@ -354,23 +566,63 @@ function sendPasswordResetEmail(to, resetUrl) {
   });
 }
 
-function isPasswordResetRateLimited(req) {
-  const key = req.socket.remoteAddress || 'unknown';
-  const now = Date.now();
-  const windowMs = 15 * 60 * 1000;
-  const current = passwordResetRequests.get(key);
-  if (!current || now - current.startedAt >= windowMs) {
-    passwordResetRequests.set(key, { startedAt: now, count: 1 });
-    return false;
-  }
-  if (current.count >= 5) return true;
-  current.count += 1;
-  if (passwordResetRequests.size > 10000) {
-    for (const [address, entry] of passwordResetRequests) {
-      if (now - entry.startedAt >= windowMs) passwordResetRequests.delete(address);
-    }
-  }
+function normalizeIpAddress(value) {
+  let ip = String(value || '').trim();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1);
+  return ip;
+}
+
+function isLoopbackIp(ip) {
+  return ip === '::1' || /^127\./.test(ip);
+}
+
+function isPrivateOrLoopbackIp(ip) {
+  if (isLoopbackIp(ip)) return true;
+  if (/^10\./.test(ip)) return true;
+  if (/^192\.168\./.test(ip)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+  if (/^169\.254\./.test(ip)) return true;
+  if (/^f[cd][0-9a-f]{2}:/i.test(ip)) return true;
   return false;
+}
+
+function validIp(value) {
+  const ip = normalizeIpAddress(value);
+  return net.isIP(ip) ? ip : '';
+}
+
+// Only accept a forwarded address when forwarded headers are explicitly
+// enabled AND the connection peer is itself a loopback/private proxy we
+// control (the frontend production server or a local reverse proxy). Direct
+// public clients cannot spoof their own address. With the default of zero
+// trusted hops the socket peer is always used.
+function clientIpFrom(remoteAddress, headers) {
+  const remote = normalizeIpAddress(remoteAddress);
+  if (!remote) return 'unknown';
+  if (TRUSTED_PROXY_HOPS < 1) return remote;
+  if (!isPrivateOrLoopbackIp(remote)) return remote;
+  const source = headers || {};
+  const forwarded = String(source['x-forwarded-for'] || '')
+    .split(',')
+    .map(part => validIp(part))
+    .filter(Boolean);
+  if (forwarded.length) return forwarded[forwarded.length - 1];
+  const realIp = validIp(source['x-real-ip']);
+  return realIp || remote;
+}
+
+function clientIp(req) {
+  return clientIpFrom(req.socket && req.socket.remoteAddress, req.headers || {});
+}
+
+function rateLimited(res, state, message) {
+  const retryAfterMs = Math.max(1000, Number(state && state.retryAfterMs) || 1000);
+  res.setHeader('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
+  return sendJson(res, 429, {
+    success: false,
+    error: message || 'Too many requests. Please try again later.'
+  });
 }
 
 // ── Response & Body Helpers ──
@@ -511,9 +763,19 @@ function requestJsonHttps(options, body) {
 }
 
 function requestOrigin(req) {
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-  const proto = forwardedProto || (req.socket.encrypted ? 'https' : 'http');
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`).split(',')[0].trim();
+  // Security-sensitive redirects must never be derived from arbitrary Host or
+  // X-Forwarded-* values. In production APP_BASE_URL is authoritative; for
+  // local development only a loopback Host header is accepted.
+  if (APP_BASE_URL) return APP_BASE_URL;
+  let host = `localhost:${PORT}`;
+  const hostHeader = String(req.headers.host || '').trim();
+  if (hostHeader) {
+    try {
+      const parsed = new URL('http://' + hostHeader);
+      if (isLoopbackHost(parsed.hostname)) host = parsed.host;
+    } catch (e) {}
+  }
+  const proto = req.socket && req.socket.encrypted ? 'https' : 'http';
   return `${proto}://${host}`;
 }
 
@@ -541,6 +803,86 @@ function safeReturnTo(value, fallback, allowedOrigin) {
     if (isLoopbackHost(u.hostname) && isLoopbackHost(allowed.hostname)) return u.toString();
   } catch (e) {}
   return fallback;
+}
+
+// ── Google OAuth state (persistent, browser-bound, single-use) ──
+const OAUTH_STATE_COOKIE = 'ax_oauth_state';
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const OAUTH_PROVIDER_ERRORS = new Set([
+  'access_denied',
+  'consent_required',
+  'login_required',
+  'interaction_required',
+  'invalid_request',
+  'server_error',
+  'temporarily_unavailable'
+]);
+
+function oauthBrowserHash(secret) {
+  return crypto.createHash('sha256').update(String(secret), 'utf8').digest('hex');
+}
+
+function oauthStateCookie(sid, browserSecret) {
+  return `${OAUTH_STATE_COOKIE}=${encodeURIComponent(sid + '.' + browserSecret)}; HttpOnly; Path=/api/auth/google; SameSite=Lax${COOKIE_SECURE}; Max-Age=${Math.floor(OAUTH_STATE_TTL_MS / 1000)}`;
+}
+
+function clearOAuthStateCookie(res) {
+  appendSetCookie(res, `${OAUTH_STATE_COOKIE}=; HttpOnly; Path=/api/auth/google; SameSite=Lax${COOKIE_SECURE}; Max-Age=0`);
+}
+
+function safeOAuthProviderError(value) {
+  const code = String(value || '').trim();
+  return OAUTH_PROVIDER_ERRORS.has(code) ? code : 'oauth_error';
+}
+
+function pruneOAuthStates(db) {
+  if (!db.oauthStates || typeof db.oauthStates !== 'object' || Array.isArray(db.oauthStates)) {
+    db.oauthStates = {};
+    return true;
+  }
+  const now = Date.now();
+  let changed = false;
+  for (const [sid, record] of Object.entries(db.oauthStates)) {
+    if (!record || !Number.isFinite(record.expiresAt) || record.expiresAt <= now) {
+      delete db.oauthStates[sid];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// Synchronous read → validate → delete → write. No await occurs between the
+// read and the write, so within this process the state is consumed exactly
+// once. Cross-process atomicity is a documented JSON-store limitation.
+function consumeOAuthState(sid, browserValue) {
+  const db = readDb();
+  const record = sid && db.oauthStates ? db.oauthStates[sid] : null;
+  let reason = '';
+  if (!record) {
+    reason = 'missing';
+  } else if (!Number.isFinite(record.expiresAt) || Date.now() > record.expiresAt) {
+    reason = 'expired';
+  } else {
+    const parts = String(browserValue || '').split('.');
+    const cookieSid = parts[0] || '';
+    const browserSecret = parts.slice(1).join('.');
+    if (!cookieSid || cookieSid !== sid || !browserSecret) {
+      reason = 'browser_mismatch';
+    } else {
+      const expected = String(record.browserHash || '');
+      const actual = oauthBrowserHash(browserSecret);
+      const expectedBuf = Buffer.from(expected);
+      const actualBuf = Buffer.from(actual);
+      if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+        reason = 'browser_mismatch';
+      }
+    }
+  }
+  if (record) {
+    delete db.oauthStates[sid];
+    writeDb(db);
+  }
+  return { db, record: reason ? null : record, reason };
 }
 
 function getLiveAvatarConfig(env) {
@@ -595,7 +937,7 @@ function callLiveAvatarApi(method, apiPath, apiKey, body) {
         if (response.statusCode < 200 || response.statusCode >= 300) {
           const message = (parsed && (parsed.message || (parsed.error && parsed.error.message))) ||
             `LiveAvatar returned HTTP ${response.statusCode}.`;
-          const error = new Error(message);
+          const error = new Error(safeProviderMessage(message));
           error.statusCode = response.statusCode >= 500 ? 502 : response.statusCode;
           return reject(error);
         }
@@ -798,11 +1140,11 @@ function extractTextFromPdfBuffer(buf) {
 
 // ── Gemini API Proxy with Model Fallback & Strict Error Reporting ──
 function safeProviderMessage(value) {
-  return String(value || '')
-    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted-google-key]')
-    .replace(/(key|api_key|apikey|access_token|authorization)=([^&\s]+)/gi, '$1=[redacted]')
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
-    .slice(0, 1000);
+  return redactSecrets(value, { secretValues: SECRET_VALUES, maxLength: 1000 });
+}
+
+function safeErrorMessage(error, fallback) {
+  return redactError(error, fallback || 'Request failed.');
 }
 
 function callGeminiRest(model, payload = {}) {
@@ -925,7 +1267,7 @@ function callGeminiWithModel(model, prompt, temperature = 0.35, maxTokens = 2048
             const errJson = JSON.parse(body);
             if (errJson.error && errJson.error.message) apiMsg = errJson.error.message;
           } catch (e) {}
-          const err = new Error(apiMsg);
+          const err = new Error(safeProviderMessage(apiMsg));
           err.statusCode = apiRes.statusCode;
           reject(err);
           return;
@@ -952,7 +1294,7 @@ function callGeminiWithModel(model, prompt, temperature = 0.35, maxTokens = 2048
     });
 
     req.on('error', e => {
-      const err = new Error(`Network interruption while contacting AI service: ${e.message}`);
+      const err = new Error(`Network interruption while contacting AI service: ${safeProviderMessage(e.message)}`);
       err.code = 'NETWORK_ERROR';
       reject(err);
     });
@@ -1041,7 +1383,7 @@ function generateGeminiSpeech(text, voice, style) {
 
         if (apiRes.statusCode >= 400) {
           const message = response.error && response.error.message
-            ? response.error.message
+            ? safeProviderMessage(response.error.message)
             : `AI speech generation failed (HTTP ${apiRes.statusCode}).`;
           const error = new Error(message);
           error.statusCode = apiRes.statusCode === 429 ? 429 : 502;
@@ -1067,7 +1409,7 @@ function generateGeminiSpeech(text, voice, style) {
     });
 
     req.on('error', error => {
-      const wrapped = new Error(`Network interruption while generating speech: ${error.message}`);
+      const wrapped = new Error(`Network interruption while generating speech: ${safeProviderMessage(error.message)}`);
       wrapped.code = 'NETWORK_ERROR';
       reject(wrapped);
     });
@@ -1205,39 +1547,52 @@ async function handleRequest(req, res) {
 
     if (name.length < 2) return sendJson(res, 400, { success: false, error: 'Please enter your full name (at least 2 characters).' });
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return sendJson(res, 400, { success: false, error: 'Please enter a valid email address.' });
-    if (password.length < 6) return sendJson(res, 400, { success: false, error: 'Password must be at least 6 characters.' });
+    if (password.length < 8) return sendJson(res, 400, { success: false, error: 'Password must be at least 8 characters.' });
+
+    const ipState = rateLimiters.registerIp.hit(`register:ip:${clientIp(req)}`);
+    if (ipState.limited) {
+      return rateLimited(res, ipState, 'Too many account creation attempts. Please try again later.');
+    }
+    const accountState = rateLimiters.registerAccount.hit(`register:account:${email}`);
+    if (accountState.limited) {
+      return rateLimited(res, accountState, 'Too many account creation attempts. Please try again later.');
+    }
 
     const db = readDb();
     const existing = findUserByEmail(db, email);
-    if (existing) return sendJson(res, 409, { success: false, error: 'An account with this email already exists. Please sign in.' });
-
-    let supabaseId = '';
-    let supabaseSyncPending = false;
-    if (supabase.isConfigured()) {
-      const cloud = await supabase.createUser({ email, password, name, college });
-      if (cloud.ok) {
-        supabaseId = cloud.id;
-      } else if (cloud.reason === 'exists') {
-        return sendJson(res, 409, { success: false, error: 'An account with this email already exists. Please sign in.' });
-      } else {
-        // Never block sign-up when the cloud store is down; retry on next login.
-        supabaseSyncPending = true;
-        console.error('Supabase sign-up failed for', email, '-', cloud.message || cloud.reason);
+    if (!existing) {
+      let supabaseId = '';
+      let supabaseSyncPending = false;
+      let cloudAccountExists = false;
+      if (supabase.isConfigured()) {
+        const cloud = await supabase.createUser({ email, password, name, college });
+        if (cloud.ok) {
+          supabaseId = cloud.id;
+        } else if (cloud.reason === 'exists') {
+          // The email already has a cloud account (possibly without a local
+          // mirror). Never create a second local identity and never reveal
+          // which case this is to the caller.
+          cloudAccountExists = true;
+        } else {
+          // Never block sign-up when the cloud store is down; retry on login.
+          supabaseSyncPending = true;
+          console.error('Supabase sign-up failed for', email, '-', safeProviderMessage(cloud.message || cloud.reason));
+        }
+      }
+      if (!cloudAccountExists) {
+        const newUser = buildStudent({ email, name, college, password, supabaseId, authProvider: 'email' });
+        if (supabaseSyncPending) newUser.supabaseSyncPending = true;
+        db.users[newUser.id] = newUser;
+        writeDb(db);
       }
     }
 
-    const newUser = buildStudent({ email, name, college, password, supabaseId, authProvider: 'email' });
-    if (supabaseSyncPending) newUser.supabaseSyncPending = true;
-    db.users[newUser.id] = newUser;
-    writeDb(db);
-
-    const token = signToken({ uid: newUser.id, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 }, db.secret);
-    setSessionCookie(res, token);
-    return sendJson(res, 201, {
+    // Uniform response for new and existing addresses: registration cannot be
+    // used to discover which emails already have accounts. No auto-login, so a
+    // response cannot reveal whether a new account was actually created.
+    return sendJson(res, 202, {
       success: true,
-      user: sanitizeUser(newUser),
-      state: { enrolled: [], solved: {}, testHistory: [], roadmapProgress: {} },
-      interviews: []
+      message: 'If this email can be used, you can now sign in with your password.'
     });
   }
 
@@ -1255,6 +1610,17 @@ async function handleRequest(req, res) {
     const email = String(body.email || '').trim().toLowerCase();
     const password = String(body.password || '');
 
+    const ipKey = `login:ip:${clientIp(req)}`;
+    const accountKey = `login:account:${email || 'unknown'}`;
+    const ipPeek = rateLimiters.loginIp.peek(ipKey);
+    if (ipPeek.limited) {
+      return rateLimited(res, ipPeek, 'Too many sign-in attempts. Please try again later.');
+    }
+    const accountPeek = rateLimiters.loginAccount.peek(accountKey);
+    if (accountPeek.limited) {
+      return rateLimited(res, accountPeek, 'Too many sign-in attempts for this account. Please try again later.');
+    }
+
     const db = readDb();
     let user = findUserByEmail(db, email);
 
@@ -1270,8 +1636,15 @@ async function handleRequest(req, res) {
       verified = true;
     }
     if (!verified) {
+      rateLimiters.loginIp.hit(ipKey);
+      rateLimiters.loginAccount.hit(accountKey);
       return sendJson(res, 401, { success: false, error: 'Invalid email or password.' });
     }
+
+    // A successful authentication clears this account's failure counter.
+    // The client-IP counter is deliberately not reset so an attacker cannot
+    // alternate with one known-good account to bypass the address limit.
+    rateLimiters.loginAccount.reset(accountKey);
 
     if (!user) {
       // Account lives in Supabase but has not been mirrored locally yet.
@@ -1301,7 +1674,7 @@ async function handleRequest(req, res) {
       }
     }
 
-    const token = signToken({ uid: user.id, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 }, db.secret);
+    const token = signStudentSession(user, db);
     setSessionCookie(res, token);
 
     const userInterviews = db.interviews.filter(item => item.userId === user.id);
@@ -1351,10 +1724,24 @@ async function handleRequest(req, res) {
     }
 
     const db = readDb();
+    if (pruneOAuthStates(db)) writeDb(db);
     // GOOGLE_OAUTH_REDIRECT is the exact callback URL registered in Google
-    // Cloud Console. It must point at this backend's /api/auth/google/callback.
-    const redirectUri = GOOGLE_OAUTH_REDIRECT || `${requestOrigin(req)}/api/auth/google/callback`;
-    const state = signToken({ kind: 'google', returnTo, redirectUri, exp: Date.now() + 10 * 60 * 1000 }, db.secret);
+    // Cloud Console. Otherwise use the configured public origin (never an
+    // arbitrary Host / X-Forwarded-* value from the request).
+    const redirectUri = GOOGLE_OAUTH_REDIRECT || `${publicAppBase(req)}/api/auth/google/callback`;
+    const sid = crypto.randomBytes(24).toString('base64url');
+    const browserSecret = crypto.randomBytes(32).toString('base64url');
+    db.oauthStates[sid] = {
+      sid,
+      returnTo,
+      redirectUri,
+      browserHash: oauthBrowserHash(browserSecret),
+      createdAt: Date.now(),
+      expiresAt: Date.now() + OAUTH_STATE_TTL_MS
+    };
+    writeDb(db);
+    const state = signToken({ kind: 'google', sid, exp: Date.now() + OAUTH_STATE_TTL_MS }, db.secret);
+    appendSetCookie(res, oauthStateCookie(sid, browserSecret));
     const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     authUrl.searchParams.set('client_id', GOOGLE_CLIENT_ID);
     authUrl.searchParams.set('redirect_uri', redirectUri);
@@ -1370,14 +1757,21 @@ async function handleRequest(req, res) {
 
   if (urlPath === '/api/auth/google/callback' && req.method === 'GET') {
     const q = new URL(req.url, 'http://localhost').searchParams;
-    const origin = requestOrigin(req);
     const appBase = publicAppBase(req);
-    const db = readDb();
     const fallback = appBase + '/#home';
-    const statePayload = verifyToken(q.get('state') || '', db.secret) || {};
-    const returnTo = safeReturnTo(statePayload.returnTo, fallback, appBase);
+    const initialDb = readDb();
+    const rawState = q.get('state') || '';
+    const statePayload = verifyToken(rawState, initialDb.secret);
+    let consumed = null;
+    if (statePayload && statePayload.kind === 'google' && statePayload.sid) {
+      const browserValue = parseCookies(req)[OAUTH_STATE_COOKIE] || '';
+      consumed = consumeOAuthState(statePayload.sid, browserValue);
+    }
+    const stateValid = Boolean(consumed && consumed.record);
+    const returnTo = safeReturnTo(stateValid ? consumed.record.returnTo : fallback, fallback, appBase);
 
     function redirectWith(params) {
+      clearOAuthStateCookie(res);
       const target = new URL(returnTo);
       Object.keys(params).forEach(k => target.searchParams.set(k, params[k]));
       res.statusCode = 302;
@@ -1385,14 +1779,16 @@ async function handleRequest(req, res) {
       return res.end();
     }
 
-    if (q.get('error')) return redirectWith({ auth: 'google', error: q.get('error') });
+    if (q.get('error')) {
+      return redirectWith({ auth: 'google', error: safeOAuthProviderError(q.get('error')) });
+    }
     if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return redirectWith({ auth: 'google', error: 'not_configured' });
-    if (!statePayload || statePayload.kind !== 'google') return redirectWith({ auth: 'google', error: 'invalid_state' });
+    if (!stateValid) return redirectWith({ auth: 'google', error: 'invalid_state' });
     const code = q.get('code');
     if (!code) return redirectWith({ auth: 'google', error: 'missing_code' });
 
     try {
-      const redirectUri = statePayload.redirectUri || `${origin}/api/auth/google/callback`;
+      const redirectUri = GOOGLE_OAUTH_REDIRECT || consumed.record.redirectUri || `${appBase}/api/auth/google/callback`;
       const tokenBody = new URLSearchParams({
         code,
         client_id: GOOGLE_CLIENT_ID,
@@ -1465,10 +1861,11 @@ async function handleRequest(req, res) {
           writeDb(fresh);
         }
       }
-      const token = signToken({ uid: user.id, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 }, fresh.secret);
+      const token = signStudentSession(user, fresh);
       setSessionCookie(res, token);
       return redirectWith({ auth: 'google', ok: '1' });
     } catch (err) {
+      console.error('Google OAuth callback failed:', safeProviderMessage(err && err.message ? err.message : 'unknown'));
       return redirectWith({ auth: 'google', error: 'server_error' });
     }
   }
@@ -1504,13 +1901,6 @@ async function handleRequest(req, res) {
         error: 'Password reset email is not configured. Please contact ASPIREX support.'
       });
     }
-    if (isPasswordResetRateLimited(req)) {
-      return sendJson(res, 429, {
-        success: false,
-        error: 'Too many password reset requests. Please try again later.'
-      });
-    }
-
     let body;
     try {
       body = await readJsonBody(req);
@@ -1520,6 +1910,17 @@ async function handleRequest(req, res) {
     const email = String(body && body.email || '').trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return sendJson(res, 400, { success: false, error: 'Please enter a valid email address.' });
+    }
+
+    const forgotIpKey = `forgot:ip:${clientIp(req)}`;
+    const forgotAccountKey = `forgot:account:${email}`;
+    const forgotIpState = rateLimiters.forgotIp.hit(forgotIpKey);
+    if (forgotIpState.limited) {
+      return rateLimited(res, forgotIpState, 'Too many password reset requests. Please try again later.');
+    }
+    const forgotAccountState = rateLimiters.forgotAccount.hit(forgotAccountKey);
+    if (forgotAccountState.limited) {
+      return rateLimited(res, forgotAccountState, 'Too many password reset requests. Please try again later.');
     }
 
     const db = readDb();
@@ -1535,11 +1936,9 @@ async function handleRequest(req, res) {
       try {
         await sendPasswordResetEmail(email, baseUrl.toString());
       } catch (error) {
-        console.error('Password reset email delivery failed:', error.message);
-        return sendJson(res, 502, {
-          success: false,
-          error: 'We could not send the password reset email. Please try again later.'
-        });
+        // Delivery failures must not change the observable response: doing so
+        // would tell the caller that this address has an account.
+        console.error('Password reset email delivery failed:', safeProviderMessage(error.message));
       }
     }
 
@@ -1559,11 +1958,21 @@ async function handleRequest(req, res) {
 
     const token = String(body && body.token || '');
     const password = String(body && body.password || '');
+    const resetIpKey = `reset:ip:${clientIp(req)}`;
+    const resetTokenKey = `reset:token:${token ? crypto.createHash('sha256').update(token).digest('hex') : 'empty'}`;
+    const resetIpState = rateLimiters.resetIp.hit(resetIpKey);
+    if (resetIpState.limited) {
+      return rateLimited(res, resetIpState, 'Too many password reset attempts. Please try again later.');
+    }
+    const resetTokenState = rateLimiters.resetToken.hit(resetTokenKey);
+    if (resetTokenState.limited) {
+      return rateLimited(res, resetTokenState, 'Too many password reset attempts. Please try again later.');
+    }
     if (!/^[A-Za-z0-9_-]{40,64}$/.test(token)) {
       return sendJson(res, 400, { success: false, error: 'This password reset link is invalid or expired.' });
     }
-    if (password.length < 6) {
-      return sendJson(res, 400, { success: false, error: 'Password must be at least 6 characters.' });
+    if (password.length < 8) {
+      return sendJson(res, 400, { success: false, error: 'Password must be at least 8 characters.' });
     }
 
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
@@ -1605,11 +2014,16 @@ async function handleRequest(req, res) {
           writeDb(db);
         }
       } catch (error) {
-        console.error('Supabase password sync failed for', user.email, '-', error.message);
+        console.error('Supabase password sync failed for', user.email, '-', safeProviderMessage(error.message));
       }
     }
 
-    const resetSession = signToken({ uid: user.id, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 }, db.secret);
+    // Changing the password revokes every previously issued cookie for this
+    // account, then issues a fresh session at the new version.
+    user.sessionVersion = getUserSessionVersion(user) + 1;
+    db.users[user.id] = user;
+    writeDb(db);
+    const resetSession = signStudentSession(user, db);
     setSessionCookie(res, resetSession);
     const userInterviews = db.interviews.filter(item => item.userId === user.id);
     return sendJson(res, 200, {
@@ -1626,6 +2040,17 @@ async function handleRequest(req, res) {
   }
 
   if (urlPath === '/api/auth/logout' && req.method === 'POST') {
+    const db = readDb();
+    const cookies = parseCookies(req);
+    const payload = verifyToken(cookies.cc_session || '', db.secret);
+    if (payload && payload.uid && db.users[payload.uid]) {
+      const user = db.users[payload.uid];
+      // Bump only this account's version so the replayable token dies while
+      // every other student's session keeps working.
+      user.sessionVersion = getUserSessionVersion(user) + 1;
+      db.users[user.id] = user;
+      writeDb(db);
+    }
     clearSessionCookie(res);
     return sendJson(res, 200, { success: true });
   }
@@ -2121,7 +2546,7 @@ Rules:
     } catch (err) {
       return sendJson(res, err.statusCode || 502, {
         success: false,
-        error: err.message || 'Unable to load LiveAvatar options.'
+        error: safeErrorMessage(err, 'Unable to load LiveAvatar options.')
       });
     }
   }
@@ -2151,7 +2576,7 @@ Rules:
     } catch (err) {
       return sendJson(res, err.statusCode || 502, {
         success: false,
-        error: err.message || 'Unable to load LiveAvatar voice preview.'
+        error: safeErrorMessage(err, 'Unable to load LiveAvatar voice preview.')
       });
     }
   }
@@ -2181,7 +2606,7 @@ Rules:
         sessionState: interviewAgent.getClientSafeSessionState(session)
       });
     } catch (err) {
-      return sendJson(res, err.statusCode || 400, { success: false, error: err.message || 'Unable to create interview session.' });
+      return sendJson(res, err.statusCode || 400, { success: false, error: safeErrorMessage(err, 'Unable to create interview session.') });
     }
   }
 
@@ -2206,7 +2631,7 @@ Rules:
       return sendJson(res, err.statusCode || 503, {
         success: false,
         code: err.code || 'REALTIME_UNAVAILABLE',
-        error: err.message || 'Realtime WebRTC voice session unavailable.'
+        error: safeErrorMessage(err, 'Realtime WebRTC voice session unavailable.')
       });
     }
   }
@@ -2251,7 +2676,7 @@ Rules:
       } catch (err) {
         return sendJson(res, err.statusCode || 400, {
           success: false,
-          error: err.message || 'Unable to correct the candidate name.'
+          error: safeErrorMessage(err, 'Unable to correct the candidate name.')
         });
       }
     }
@@ -2321,7 +2746,7 @@ Rules:
         return sendJson(res, err.statusCode || 502, {
           success: false,
           code: err.code || 'LIVEAVATAR_SESSION_FAILED',
-          error: err.message || 'Unable to create a LiveAvatar session token.'
+          error: safeErrorMessage(err, 'Unable to create a LiveAvatar session token.')
         });
       }
     }
@@ -2356,7 +2781,7 @@ Rules:
       } catch (err) {
         return sendJson(res, err.statusCode || 502, {
           success: false,
-          error: err.message || 'Unable to stop the LiveAvatar session.'
+          error: safeErrorMessage(err, 'Unable to stop the LiveAvatar session.')
         });
       }
     }
@@ -2376,7 +2801,7 @@ Rules:
         writeDb(db);
         return sendJson(res, 200, { success: true, ...result, ...(savedRecord ? { savedRecord } : {}) });
       } catch (err) {
-        return sendJson(res, err.statusCode || 500, { success: false, error: err.message || 'Failed to process interview turn.' });
+        return sendJson(res, err.statusCode || 500, { success: false, error: safeErrorMessage(err, 'Failed to process interview turn.') });
       }
     }
 
@@ -2388,7 +2813,7 @@ Rules:
         writeDb(db);
         return sendJson(res, 200, { success: true, ...result });
       } catch (err) {
-        return sendJson(res, err.statusCode || 400, { success: false, error: err.message || 'Failed to sync turn.' });
+        return sendJson(res, err.statusCode || 400, { success: false, error: safeErrorMessage(err, 'Failed to sync turn.') });
       }
     }
 
@@ -2461,8 +2886,8 @@ Rules:
         try {
           await stopLiveAvatarSession(session);
         } catch (stopError) {
-          providerCleanupWarning = stopError.message || 'The LiveAvatar session could not be stopped remotely.';
-          console.error('LiveAvatar cleanup failed for interview session:', session.id, providerCleanupWarning);
+          providerCleanupWarning = safeErrorMessage(stopError, 'The LiveAvatar session could not be stopped remotely.');
+          console.error('LiveAvatar cleanup failed for interview session:', session.id, safeProviderMessage(providerCleanupWarning));
         }
         const report = session.status === 'ended' && session.report
           ? session.report
@@ -2478,7 +2903,7 @@ Rules:
           sessionState: interviewAgent.getClientSafeSessionState(session)
         });
       } catch (err) {
-        return sendJson(res, 500, { success: false, error: err.message || 'Unable to finalize interview session.' });
+        return sendJson(res, 500, { success: false, error: safeErrorMessage(err, 'Unable to finalize interview session.') });
       }
     }
 
@@ -2518,7 +2943,7 @@ Rules:
       }
       return sendJson(res, 503, { success: false, code: 'SARVAM_AUDIO_PENDING', error: 'Use browser SpeechRecognition fallback.' });
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message || 'STT transcription failed.' });
+      return sendJson(res, 500, { success: false, error: safeErrorMessage(err, 'STT transcription failed.') });
     }
   }
 
@@ -2562,7 +2987,7 @@ Rules:
         apiRes.candidates[0].content.parts.map(p => p.text || '').join(' ').trim()) || '';
       return sendJson(res, 200, { success: true, provider: 'gemini', transcript });
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message || 'STT transcription failed.' });
+      return sendJson(res, 500, { success: false, error: safeErrorMessage(err, 'STT transcription failed.') });
     }
   }
 
@@ -2602,7 +3027,7 @@ Rules:
         apiRes.candidates[0].content.parts.map(p => p.text || '').join(' ').trim()) || '';
       return sendJson(res, 200, { success: true, transcript });
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message || 'Audio transcription failed.' });
+      return sendJson(res, 500, { success: false, error: safeErrorMessage(err, 'Audio transcription failed.') });
     }
   }
 
@@ -2646,7 +3071,7 @@ Rules:
       return sendJson(res, error.statusCode || 502, {
         success: false,
         code: error.code || 'SPEECH_GENERATION_FAILED',
-        error: error.message || 'Unable to generate interviewer speech.'
+        error: safeErrorMessage(error, 'Unable to generate interviewer speech.')
       });
     }
   }
@@ -2716,7 +3141,7 @@ Return strictly valid JSON with this exact schema:
       return sendJson(res, err.statusCode || 502, {
         success: false,
         code: err.code || 'AI_ERROR',
-        error: err.message || 'Unable to generate questions right now.'
+        error: safeErrorMessage(err, 'Unable to generate questions right now.')
       });
     }
   }
@@ -2891,7 +3316,7 @@ Return strictly valid JSON:
       return sendJson(res, err.statusCode || 502, {
         success: false,
         code: err.code || 'AI_ERROR',
-        error: err.message || 'AI evaluation failed. Please retry.'
+        error: safeErrorMessage(err, 'AI evaluation failed. Please retry.')
       });
     }
   }
@@ -3005,7 +3430,7 @@ ${resumeText.slice(0, 6000)}
       return sendJson(res, err.statusCode || 502, {
         success: false,
         code: err.code || 'AI_ERROR',
-        error: err.message || 'Resume analysis failed.'
+        error: safeErrorMessage(err, 'Resume analysis failed.')
       });
     }
   }
@@ -3034,7 +3459,7 @@ ${resumeText.slice(0, 6000)}
       writeDb(db);
       return sendJson(res, 200, { success: true, session, questions: session.questions });
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message || 'Failed to create session.' });
+      return sendJson(res, 500, { success: false, error: safeErrorMessage(err, 'Failed to create session.') });
     }
   }
 
@@ -3112,7 +3537,7 @@ ${resumeText.slice(0, 6000)}
       } : null;
       return sendJson(res, 200, { success: true, answer });
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message || 'Failed to save answer.' });
+      return sendJson(res, 500, { success: false, error: safeErrorMessage(err, 'Failed to save answer.') });
     }
   }
 
@@ -3322,22 +3747,37 @@ ${resumeText.slice(0, 6000)}
     } catch (err) {
       return sendJson(res, err.statusCode || 400, {
         success: false,
-        error: err.message || 'Unable to correct the candidate name.'
+        error: safeErrorMessage(err, 'Unable to correct the candidate name.')
       });
     }
   }
 
   // ── 3c. Admin Authentication, Content CRUD, Uploads & Public Content ──
   if (urlPath.startsWith('/uploads/') && req.method === 'GET') {
-    const safeName = path.basename(decodeURIComponent(urlPath.slice('/uploads/'.length)));
-    const filePath = path.join(UPLOADS_DIR, safeName);
-    if (!filePath.startsWith(UPLOADS_DIR) || !fs.existsSync(filePath)) {
+    let requested;
+    try {
+      requested = decodeURIComponent(urlPath.slice('/uploads/'.length));
+    } catch (e) {
+      return sendJson(res, 400, { success: false, error: 'Invalid file request.' });
+    }
+    const safeName = path.basename(requested);
+    const ext = path.extname(safeName).toLowerCase();
+    if (!safeName || safeName !== requested || !Object.prototype.hasOwnProperty.call(UPLOAD_RULES, ext)) {
       return sendJson(res, 404, { success: false, error: 'File not found' });
     }
-    const ext = path.extname(safeName).toLowerCase();
-    const mimeMap = { '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.mp4': 'video/mp4', '.webm': 'video/webm', '.txt': 'text/plain' };
+    const db = readDb();
+    if (!publishedUploadNames(db).has(safeName)) {
+      return sendJson(res, 404, { success: false, error: 'File not found' });
+    }
+    const filePath = resolvePublicUploadPath(safeName);
+    if (!filePath) {
+      return sendJson(res, 404, { success: false, error: 'File not found' });
+    }
     res.statusCode = 200;
-    res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
+    res.setHeader('Content-Type', UPLOAD_MIME[ext] || 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
     return fs.createReadStream(filePath).pipe(res);
   }
 
@@ -3356,22 +3796,27 @@ ${resumeText.slice(0, 6000)}
   }
 
   if (urlPath === '/api/admin/login' && req.method === 'POST') {
-    const ip = req.socket.remoteAddress || 'local';
-    const rec = adminLoginAttempts.get(ip) || { count: 0, resetAt: Date.now() + 60000 };
-    if (Date.now() > rec.resetAt) { rec.count = 0; rec.resetAt = Date.now() + 60000; }
-    if (rec.count >= 10) return sendJson(res, 429, { success: false, error: 'Too many login attempts. Please wait a minute.' });
+    // Never authenticate against unset credentials: an empty username/password
+    // pair must not be treated as a valid login.
+    if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
+      return sendJson(res, 503, { success: false, error: 'Admin login is not configured.' });
+    }
+    const adminIpKey = `admin:ip:${clientIp(req)}`;
+    const adminState = rateLimiters.adminIp.peek(adminIpKey);
+    if (adminState.limited) {
+      return rateLimited(res, adminState, 'Too many login attempts. Please wait a minute.');
+    }
     try {
       const body = await readJsonBody(req);
       const username = String(body.username || '').trim();
       const password = String(body.password || '');
-      if (username !== ADMIN_USERNAME || password !== ADMIN_PASSWORD) {
-        rec.count += 1;
-        adminLoginAttempts.set(ip, rec);
+      if (!safeTextEqual(username, ADMIN_USERNAME) || !safeTextEqual(password, ADMIN_PASSWORD)) {
+        rateLimiters.adminIp.hit(adminIpKey);
         return sendJson(res, 401, { success: false, error: 'Invalid admin username or password.' });
       }
-      adminLoginAttempts.delete(ip);
+      rateLimiters.adminIp.reset(adminIpKey);
       const db = readDb();
-      const token = signToken({ role: 'admin', username, exp: Date.now() + 24 * 60 * 60 * 1000 }, db.secret);
+      const token = signToken({ role: 'admin', username, av: getAdminSessionVersion(db), exp: Date.now() + 24 * 60 * 60 * 1000 }, db.secret);
       res.setHeader('Set-Cookie', `ax_admin_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax${COOKIE_SECURE}; Max-Age=86400`);
       return sendJson(res, 200, { success: true, admin: { username, role: 'admin' } });
     } catch (err) {
@@ -3380,6 +3825,11 @@ ${resumeText.slice(0, 6000)}
   }
 
   if (urlPath === '/api/admin/logout' && req.method === 'POST') {
+    const db = readDb();
+    // A single shared admin credential exists, so logging out revokes every
+    // outstanding admin cookie, not just the browser's own copy.
+    db.adminSessionVersion = getAdminSessionVersion(db) + 1;
+    writeDb(db);
     res.setHeader('Set-Cookie', `ax_admin_session=; Path=/; HttpOnly; SameSite=Lax${COOKIE_SECURE}; Max-Age=0`);
     return sendJson(res, 200, { success: true });
   }
@@ -3455,26 +3905,63 @@ ${resumeText.slice(0, 6000)}
 
     if (urlPath === '/api/admin/upload' && req.method === 'POST') {
       try {
-        const body = await readJsonBody(req, 25 * 1024 * 1024);
-        const origName = String(body.fileName || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
+        const body = await readJsonBody(req, Math.ceil(MAX_UPLOAD_BYTES * 1.4) + 8192);
+        const rawName = String(body && body.fileName || '').trim();
+        const origName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'file';
         const ext = path.extname(origName).toLowerCase();
-        const allowed = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.mp4', '.webm', '.txt', '.doc', '.docx']);
-        if (!allowed.has(ext)) return sendJson(res, 400, { success: false, error: 'Unsupported file type.' });
-        const base64Data = String(body.base64 || '').replace(/^data:[^;]+;base64,/, '');
-        if (!base64Data) return sendJson(res, 400, { success: false, error: 'Empty file.' });
+        if (!Object.prototype.hasOwnProperty.call(UPLOAD_RULES, ext)) {
+          return sendJson(res, 400, { success: false, error: 'Unsupported file type.' });
+        }
+
+        let declaredMime = String(body && body.mimeType || '').trim().toLowerCase();
+        let base64Data = String(body && body.base64 || '');
+        const dataUrl = /^data:([^;,]*)(?:;[^,]*)?;base64,(.*)$/s.exec(base64Data);
+        if (dataUrl) {
+          if (!declaredMime) declaredMime = String(dataUrl[1] || '').toLowerCase();
+          base64Data = dataUrl[2];
+        }
+        base64Data = base64Data.replace(/\s+/g, '');
+        if (!base64Data || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64Data)) {
+          return sendJson(res, 400, { success: false, error: 'Invalid upload data.' });
+        }
         const buf = Buffer.from(base64Data, 'base64');
-        const safeName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
-        fs.writeFileSync(path.join(UPLOADS_DIR, safeName), buf);
-        const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-        const proto = forwardedProto || (req.socket.encrypted ? 'https' : 'http');
-        const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`).split(',')[0].trim();
-        const fileUrl = `${proto}://${host}/uploads/${safeName}`;
+        if (!buf.length) return sendJson(res, 400, { success: false, error: 'Empty file.' });
+        if (buf.length > MAX_UPLOAD_BYTES) {
+          return sendJson(res, 413, { success: false, error: 'File is too large.' });
+        }
+
+        const kind = uploadKindFromBuffer(buf);
+        if (UPLOAD_RULES[ext].indexOf(kind) < 0) {
+          return sendJson(res, 400, { success: false, error: 'File content does not match its type.' });
+        }
+        const expectedMime = UPLOAD_MIME[ext];
+        const declared = declaredMime.split(';')[0].trim();
+        if (declared && declared !== 'application/octet-stream' && declared !== expectedMime) {
+          return sendJson(res, 400, { success: false, error: 'File content does not match its type.' });
+        }
+
+        const safeName = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}${ext}`;
+        fs.writeFileSync(path.join(UPLOADS_ROOT, safeName), buf, { flag: 'wx' });
+        const fileUrl = `${publicAppBase(req)}/uploads/${safeName}`;
         db.uploadHistory = db.uploadHistory || [];
-        db.uploadHistory.unshift({ id: 'upl_' + crypto.randomUUID(), originalName: origName, fileName: safeName, fileUrl, size: buf.length, uploadedBy: admin.username, createdAt: new Date().toISOString() });
+        db.uploadHistory.unshift({
+          id: 'upl_' + crypto.randomUUID(),
+          originalName: origName,
+          fileName: safeName,
+          fileUrl,
+          size: buf.length,
+          visibility: 'public',
+          uploadedBy: admin.username,
+          createdAt: new Date().toISOString()
+        });
         writeDb(db);
         return sendJson(res, 200, { success: true, fileUrl, fileName: safeName, originalName: origName, size: buf.length });
       } catch (err) {
-        return sendJson(res, 500, { success: false, error: err.message || 'Upload failed.' });
+        if (err && err.message === 'PAYLOAD_TOO_LARGE') {
+          return sendJson(res, 413, { success: false, error: 'File is too large.' });
+        }
+        console.error('Admin upload failed:', safeErrorMessage(err, 'Upload failed.'));
+        return sendJson(res, 500, { success: false, error: 'Upload failed.' });
       }
     }
 
@@ -3525,7 +4012,7 @@ ${resumeText.slice(0, 6000)}
 function createAppServer() {
   const srv = http.createServer((req, res) => {
     handleRequest(req, res).catch(err => {
-      console.error('Unhandled request error:', err);
+      console.error('Unhandled request error:', safeProviderMessage(err && err.message ? err.message : String(err)));
       if (!res.headersSent) sendJson(res, 500, { success: false, error: 'Internal server error' });
     });
   });
@@ -3545,11 +4032,16 @@ if (require.main === module) {
       if (result.reachable) {
         console.log(`Supabase connected: ${supabase.publicUrl()}`);
       } else {
-        console.warn(`Supabase configured but unreachable (${result.message || result.status || 'unknown'}); local login fallback is active.`);
+        console.warn(`Supabase configured but unreachable (${safeProviderMessage(result.message || result.status || 'unknown')}); local login fallback is active.`);
       }
     }).catch(() => {});
   } else {
     console.log('Supabase not configured; using local account storage only.');
+  }
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    console.warn('Google sign-in is disabled: set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on this backend service to enable it. Email/password login remains available.');
+  } else {
+    console.log('Google sign-in is configured.');
   }
 }
 

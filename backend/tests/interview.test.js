@@ -57,6 +57,19 @@ function requestJson(method, urlPath, body, cookie) {
   });
 }
 
+// Registration is deliberately uniform (202, no session) so it cannot reveal
+// whether an address already has an account. Tests that need a session must
+// register, then log in explicitly.
+async function registerStudent(name, email, password) {
+  const registration = await requestJson('POST', '/api/auth/register', { name, email, password });
+  assert.equal(registration.status, 202);
+  assert.equal(registration.data.success, true);
+  assert.equal(registration.cookie, undefined);
+  const login = await requestJson('POST', '/api/auth/login', { email, password });
+  assert.equal(login.status, 200);
+  return { registration, login, cookie: login.cookie, user: login.data.user };
+}
+
 test.before(async () => {
   server = createAppServer();
   await new Promise(resolve => {
@@ -105,21 +118,11 @@ test('Authentication & strict session isolation across students', async () => {
   const unauthGen = await requestJson('POST', '/api/ai/generate-questions', { role: 'SDE' });
   assert.equal(unauthGen.status, 401);
 
-  const regA = await requestJson('POST', '/api/auth/register', {
-    name: 'Student Alpha',
-    email: 'alpha@example.com',
-    password: 'password123'
-  });
-  assert.equal(regA.status, 201);
-  const cookieA = regA.cookie;
+  const studentA = await registerStudent('Student Alpha', 'alpha@example.com', 'password123');
+  const cookieA = studentA.cookie;
 
-  const regB = await requestJson('POST', '/api/auth/register', {
-    name: 'Student Beta',
-    email: 'beta@example.com',
-    password: 'password123'
-  });
-  assert.equal(regB.status, 201);
-  const cookieB = regB.cookie;
+  const studentB = await registerStudent('Student Beta', 'beta@example.com', 'password123');
+  const cookieB = studentB.cookie;
 
   const created = await requestJson('POST', '/api/interview/sessions', {
     interviewType: 'Technical',
@@ -898,21 +901,11 @@ test('Admin CRUD for courses, roadmaps, recordings and notes syncs to public con
 test('React compatibility name correction: ownership, report sync, unrelated content preserved, account unchanged', async () => {
   // Self-contained accounts so the test does not depend on another test's setup.
   const stamp = Date.now();
-  const regA = await requestJson('POST', '/api/auth/register', {
-    name: 'Compat Student A',
-    email: `compat-a-${stamp}@example.com`,
-    password: 'password123'
-  });
-  assert.equal(regA.status, 201);
-  const cookieA = regA.cookie;
+  const studentA = await registerStudent('Compat Student A', `compat-a-${stamp}@example.com`, 'password123');
+  const cookieA = studentA.cookie;
 
-  const regB = await requestJson('POST', '/api/auth/register', {
-    name: 'Compat Student B',
-    email: `compat-b-${stamp}@example.com`,
-    password: 'password123'
-  });
-  assert.equal(regB.status, 201);
-  const cookieB = regB.cookie;
+  const studentB = await registerStudent('Compat Student B', `compat-b-${stamp}@example.com`, 'password123');
+  const cookieB = studentB.cookie;
 
   const meBefore = await requestJson('GET', '/api/auth/me', undefined, cookieA);
   assert.equal(meBefore.status, 200);
@@ -1025,8 +1018,8 @@ test('Auth gate always renders a visible state instead of an empty welcome dialo
   assert.ok(/setTimeout\(function \(\) \{[\s\S]*?settleAuth\(null\)/.test(appJs), 'auth safety timeout missing');
   assert.ok(authCss.includes('.auth-checking'), 'auth checking style missing');
   // Cache-busted assets so the hardened gate is actually loaded.
-  assert.ok(html.includes('js/app.js?v=23'), 'app.js cache-bust not bumped');
-  assert.ok(html.includes('css/auth-gate.css?v=6'), 'auth-gate.css cache-bust not bumped');
+  assert.ok(html.includes('js/app.js?v=24'), 'app.js cache-bust not bumped');
+  assert.ok(html.includes('css/auth-gate.css?v=7'), 'auth-gate.css cache-bust not bumped');
 });
 
 test('Resume upload rejects unreadable or unsupported files instead of scoring them as empty resumes', () => {
@@ -1068,13 +1061,8 @@ test('Resume processing never substitutes a filename placeholder or invents a re
 });
 
 test('Compatibility interview completion emits rich six-criteria reports without duplicate saved copies', async () => {
-  const reg = await requestJson('POST', '/api/auth/register', {
-    name: 'Report Schema Student',
-    email: `report-schema-${Date.now()}@example.com`,
-    password: 'password123'
-  });
-  assert.equal(reg.status, 201);
-  const cookie = reg.cookie;
+  const student = await registerStudent('Report Schema Student', `report-schema-${Date.now()}@example.com`, 'password123');
+  const cookie = student.cookie;
   const questionText = 'How would you design a scalable REST API with PostgreSQL?';
   const created = await requestJson('POST', '/api/interview/session', {
     targetRole: 'Backend Engineer',
@@ -1189,16 +1177,12 @@ test('Gemini transcription has a real provider call, valid separate inlineData, 
   wav.write('data', 36);
   wav.writeUInt32LE(dataSize, 40);
 
-  const registration = await requestJson('POST', '/api/auth/register', {
-    name: 'Silent Test',
-    email: `silent-${Date.now()}@example.com`,
-    password: 'password123'
-  });
-  assert.equal(registration.status, 201);
+  const silentStudent = await registerStudent('Silent Test', `silent-${Date.now()}@example.com`, 'password123');
+  const registration = silentStudent.registration;
   const silent = await requestJson('POST', '/api/stt/transcribe', {
     audioBase64: wav.toString('base64'),
     mimeType: 'audio/wav'
-  }, registration.cookie);
+  }, silentStudent.cookie);
   assert.equal(silent.status, 200);
   assert.equal(silent.data.success, true);
   assert.equal(silent.data.transcript, '');
@@ -1210,4 +1194,147 @@ test('Gemini transcription has a real provider call, valid separate inlineData, 
   assert.ok(active.includes('if (!forceSkip && !recordedText)'));
   assert.ok(active.includes('Speech transcription failed'));
   assert.ok(active.includes('or use Skip Question') || active.includes('or type your answer'));
+});
+
+test('Admin login rejects blank or partial credentials and never issues a session', async () => {
+  const blank = await requestJson('POST', '/api/admin/login', { username: '', password: '' });
+  assert.equal(blank.status, 401);
+  assert.equal(blank.data.success, false);
+  assert.ok(!blank.cookie);
+
+  const blankPassword = await requestJson('POST', '/api/admin/login', {
+    username: 'test-admin',
+    password: ''
+  });
+  assert.equal(blankPassword.status, 401);
+  assert.ok(!blankPassword.cookie);
+
+  const blankUsername = await requestJson('POST', '/api/admin/login', {
+    username: '',
+    password: 'test-admin-pass'
+  });
+  assert.equal(blankUsername.status, 401);
+  assert.ok(!blankUsername.cookie);
+
+  const forged = await requestJson('GET', '/api/admin/me', undefined, 'ax_admin_session=abc.def');
+  assert.equal(forged.status, 401);
+});
+
+test('Student logout revokes the signed cookie, rejects replay, and preserves other students', async () => {
+  const studentC = await registerStudent('Logout One', `logout-one-${Date.now()}@example.com`, 'password123');
+  const replayCookie = studentC.cookie;
+
+  const studentD = await registerStudent('Logout Bystander', `logout-two-${Date.now()}@example.com`, 'password123');
+  const bystanderCookie = studentD.cookie;
+
+  const before = await requestJson('GET', '/api/auth/me', undefined, replayCookie);
+  assert.equal(before.data.authenticated, true);
+
+  const logout = await requestJson('POST', '/api/auth/logout', {}, replayCookie);
+  assert.equal(logout.status, 200);
+  assert.equal(logout.data.success, true);
+  assert.ok(/^cc_session=$/.test(logout.cookie), 'logout must clear the session cookie');
+
+  // The captured pre-logout cookie must no longer authenticate anywhere.
+  const replayMe = await requestJson('GET', '/api/auth/me', undefined, replayCookie);
+  assert.equal(replayMe.data.authenticated, false);
+  assert.equal(replayMe.data.user, null);
+  const replayProtected = await requestJson('POST', '/api/interview/sessions', { role: 'SDE' }, replayCookie);
+  assert.equal(replayProtected.status, 401);
+
+  // Revocation is scoped to the account that logged out.
+  const bystanderMe = await requestJson('GET', '/api/auth/me', undefined, bystanderCookie);
+  assert.equal(bystanderMe.data.authenticated, true);
+  const bystanderCreate = await requestJson('POST', '/api/interview/sessions', { role: 'SDE' }, bystanderCookie);
+  assert.equal(bystanderCreate.status, 201);
+
+  // Re-authenticating issues a cookie at the new session version.
+  const relogin = await requestJson('POST', '/api/auth/login', {
+    email: studentC.user.email,
+    password: 'password123'
+  });
+  assert.equal(relogin.status, 200);
+  assert.notEqual(relogin.cookie, replayCookie);
+  const afterRelogin = await requestJson('GET', '/api/auth/me', undefined, relogin.cookie);
+  assert.equal(afterRelogin.data.authenticated, true);
+  const oldAgain = await requestJson('GET', '/api/auth/me', undefined, replayCookie);
+  assert.equal(oldAgain.data.authenticated, false);
+});
+
+test('Expired session tokens are rejected for reads and protected APIs', async () => {
+  const crypto = require('node:crypto');
+  const db = JSON.parse(fs.readFileSync(process.env.ASPIREX_DB_PATH, 'utf8'));
+  const data = Buffer.from(JSON.stringify({ uid: 'stu_expired', sv: 0, exp: Date.now() - 1000 }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', db.secret).update(data).digest('base64url');
+  const expiredCookie = `cc_session=${encodeURIComponent(`${data}.${sig}`)}`;
+
+  const me = await requestJson('GET', '/api/auth/me', undefined, expiredCookie);
+  assert.equal(me.status, 200);
+  assert.equal(me.data.authenticated, false);
+
+  const protectedCall = await requestJson('POST', '/api/interview/sessions', { role: 'SDE' }, expiredCookie);
+  assert.equal(protectedCall.status, 401);
+});
+
+test('Password reset revokes existing sessions and issues a working replacement', async () => {
+  const crypto = require('node:crypto');
+  const student = await registerStudent('Reset Session', `reset-session-${Date.now()}@example.com`, 'password123');
+  const oldCookie = student.cookie;
+
+  const raw = crypto.randomBytes(36).toString('base64url');
+  assert.match(raw, /^[A-Za-z0-9_-]{40,64}$/);
+  const db = JSON.parse(fs.readFileSync(process.env.ASPIREX_DB_PATH, 'utf8'));
+  const user = db.users[student.user.id];
+  user.passwordResetTokenHash = crypto.createHash('sha256').update(raw).digest('hex');
+  user.passwordResetExpiresAt = Date.now() + 30 * 60 * 1000;
+  fs.writeFileSync(process.env.ASPIREX_DB_PATH, JSON.stringify(db, null, 2), 'utf8');
+
+  const reset = await requestJson('POST', '/api/auth/reset-password', {
+    token: raw,
+    password: 'newpassword456'
+  });
+  assert.equal(reset.status, 200);
+
+  const oldMe = await requestJson('GET', '/api/auth/me', undefined, oldCookie);
+  assert.equal(oldMe.data.authenticated, false);
+  const newMe = await requestJson('GET', '/api/auth/me', undefined, reset.cookie);
+  assert.equal(newMe.data.authenticated, true);
+
+  const login = await requestJson('POST', '/api/auth/login', {
+    email: student.user.email,
+    password: 'newpassword456'
+  });
+  assert.equal(login.status, 200);
+});
+
+test('Admin logout revokes the admin cookie and rejects replay while re-login still works', async () => {
+  const login = await requestJson('POST', '/api/admin/login', {
+    username: 'test-admin',
+    password: 'test-admin-pass'
+  });
+  assert.equal(login.status, 200);
+  const replayCookie = login.cookie;
+
+  const before = await requestJson('GET', '/api/admin/me', undefined, replayCookie);
+  assert.equal(before.status, 200);
+  assert.equal(before.data.admin.role, 'admin');
+
+  const logout = await requestJson('POST', '/api/admin/logout', {}, replayCookie);
+  assert.equal(logout.status, 200);
+  assert.ok(/^ax_admin_session=$/.test(logout.cookie), 'admin logout must clear the cookie');
+
+  const replay = await requestJson('GET', '/api/admin/me', undefined, replayCookie);
+  assert.equal(replay.status, 401);
+  const replayStats = await requestJson('GET', '/api/admin/stats', undefined, replayCookie);
+  assert.equal(replayStats.status, 401);
+
+  const relogin = await requestJson('POST', '/api/admin/login', {
+    username: 'test-admin',
+    password: 'test-admin-pass'
+  });
+  assert.equal(relogin.status, 200);
+  const after = await requestJson('GET', '/api/admin/me', undefined, relogin.cookie);
+  assert.equal(after.status, 200);
+  const oldAgain = await requestJson('GET', '/api/admin/me', undefined, replayCookie);
+  assert.equal(oldAgain.status, 401);
 });

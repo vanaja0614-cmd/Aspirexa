@@ -105,7 +105,7 @@ The login page shows **Continue with Google** plus email/password. The Google bu
    | Field | Local development | Production |
    | --- | --- | --- |
    | Authorized JavaScript origin | `http://localhost:4000` | `https://your-domain.example` |
-   | Authorized redirect URI | `http://localhost:3000/api/auth/google/callback` | `https://api.your-domain.example/api/auth/google/callback` |
+   | Authorized redirect URI | `http://localhost:4000/api/auth/google/callback` | `https://your-domain.example/api/auth/google/callback` |
 
 5. Copy the generated values into `.env` and restart the backend:
    ```env
@@ -113,7 +113,7 @@ The login page shows **Continue with Google** plus email/password. The Google bu
    GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
    GOOGLE_CLIENT_SECRET=your-client-secret
    # Optional if the callback is not on the same host as the API:
-   # GOOGLE_OAUTH_REDIRECT=http://localhost:3000/api/auth/google/callback
+   # GOOGLE_OAUTH_REDIRECT=http://localhost:4000/api/auth/google/callback
    ```
 6. Verify with `GET /api/auth/google/status`; it should return `{"success":true,"configured":true}`.
 

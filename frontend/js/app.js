@@ -2663,7 +2663,8 @@
       }
 
       var googleBlock = isLogin
-        ? '<button type="button" class="auth-google-btn" id="auth-google-btn">' +
+        ? '<div class="auth-divider" aria-hidden="true"><span>OR CONTINUE WITH</span></div>' +
+          '<button type="button" class="auth-google-btn is-checking" id="auth-google-btn" disabled aria-describedby="auth-google-note">' +
             '<svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">' +
             '<path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>' +
             '<path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>' +
@@ -2671,7 +2672,7 @@
             '<path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>' +
             '</svg><span>Continue with Google</span>' +
           '</button>' +
-          '<div class="auth-divider"><span>or continue with email</span></div>'
+          '<p class="auth-google-note" id="auth-google-note" role="status" aria-live="polite">Checking Google sign-in availability…</p>'
         : '';
 
       container.innerHTML =
@@ -2679,9 +2680,8 @@
         (isForgot
           ? '<h3>Forgot your password?</h3><p class="auth-description">Enter your account email and we’ll send a secure reset link if it matches an account.</p>'
           : isReset
-            ? '<h3>Set a new password</h3><p class="auth-description">Choose a new password with at least 6 characters.</p>'
+            ? '<h3>Set a new password</h3><p class="auth-description">Choose a new password with at least 8 characters.</p>'
             : '') +
-        (isLogin ? '<div id="auth-google-slot" hidden></div>' : '') +
         '<form class="auth-form" id="auth-form" novalidate>' +
         formFields +
         (isLogin ? '<button class="auth-secondary auth-forgot" type="button" id="auth-forgot">Forgot password?</button>' : '') +
@@ -2689,42 +2689,89 @@
         '<button class="btn" id="auth-submit-btn" type="submit">' + actionLabel + '</button>' +
         (isForgot || isReset ? '<button class="auth-secondary auth-back-link" type="button" id="auth-back">Back to Sign In</button>' : '') +
         '</form>' +
+        googleBlock +
         '</div>';
 
-      // Only show "Continue with Google" when the backend has a real OAuth
-      // client configured. Otherwise the login card stays clean and no
-      // "not configured" error is shown to students.
+      // The Google option is always present on the login screen. It starts
+      // disabled while the backend status is checked, becomes enabled only
+      // when the backend reports a real OAuth client, and stays disabled with
+      // a helpful message otherwise. Email/password login never depends on it.
       if (isLogin) {
         var apiRoot = (window.ASPIREX_API_BASE || "").replace(/\/$/, "");
-        var googleSlot = $("auth-google-slot");
-        if (googleSlot) {
-          fetch(apiRoot + "/api/auth/google/status", { credentials: "include" })
-            .then(function (response) { return response.json(); })
-            .then(function (data) {
-              var configured = !!(data && data.configured);
-              if (configured) {
-                googleSlot.innerHTML = googleBlock;
-                googleSlot.removeAttribute("hidden");
-                var googleButton = $("auth-google-btn");
-                if (googleButton) {
-                  googleButton.onclick = function () {
-                    googleButton.disabled = true;
-                    googleButton.classList.add("is-loading");
-                    window.location.href = apiRoot + "/api/auth/google/start?returnTo=" +
-                      encodeURIComponent(location.origin + location.pathname + "#home");
-                  };
-                }
-              }
-              if (options.googleError && (configured || options.googleError !== "not_configured")) {
-                var googleNote = $("auth-feedback");
-                if (googleNote) {
-                  googleNote.textContent = "Google sign-in could not be completed. Please try again or use your email and password.";
-                  googleNote.className = "auth-feedback error";
-                }
-              }
-            })
-            .catch(function () { /* keep email/password working if status fails */ });
+        var googleButton = $("auth-google-btn");
+        var googleNote = $("auth-google-note");
+        var googleReady = false;
+
+        function setGoogleUnavailable(message) {
+          googleReady = false;
+          if (!googleButton) return;
+          googleButton.disabled = true;
+          googleButton.classList.remove("is-checking", "is-ready", "is-loading");
+          googleButton.classList.add("is-unavailable");
+          googleButton.setAttribute("aria-disabled", "true");
+          if (googleNote) {
+            googleNote.textContent = message;
+            googleNote.className = "auth-google-note";
+            googleNote.hidden = false;
+          }
         }
+
+        function setGoogleReady() {
+          googleReady = true;
+          if (!googleButton) return;
+          googleButton.disabled = false;
+          googleButton.classList.remove("is-checking", "is-unavailable", "is-loading");
+          googleButton.classList.add("is-ready");
+          googleButton.removeAttribute("aria-disabled");
+          if (googleNote) {
+            googleNote.textContent = "";
+            googleNote.hidden = true;
+          }
+        }
+
+        function applyGoogleError() {
+          if (!options.googleError || !googleNote) return;
+          if (options.googleError === "not_configured") {
+            setGoogleUnavailable("Google sign-in is temporarily unavailable.");
+            return;
+          }
+          if (googleReady) {
+            googleNote.textContent = "Google sign-in could not be completed. Please try again or use your email and password.";
+            googleNote.className = "auth-google-note error";
+            googleNote.hidden = false;
+          }
+        }
+
+        if (googleButton) {
+          googleButton.onclick = function () {
+            if (!googleReady || googleButton.disabled) return;
+            googleButton.disabled = true;
+            googleButton.classList.remove("is-ready");
+            googleButton.classList.add("is-loading");
+            if (googleNote) {
+              googleNote.textContent = "Redirecting to Google…";
+              googleNote.className = "auth-google-note";
+              googleNote.hidden = false;
+            }
+            var returnTo = location.origin + location.pathname + "#home";
+            window.location.assign(apiRoot + "/api/auth/google/start?returnTo=" + encodeURIComponent(returnTo));
+          };
+        }
+
+        fetch(apiRoot + "/api/auth/google/status", { credentials: "include" })
+          .then(function (response) {
+            if (!response.ok) throw new Error("Google status request failed.");
+            return response.json();
+          })
+          .then(function (data) {
+            if (data && data.configured) setGoogleReady();
+            else setGoogleUnavailable("Google sign-in is temporarily unavailable.");
+            applyGoogleError();
+          })
+          .catch(function () {
+            setGoogleUnavailable("Google sign-in is temporarily unavailable.");
+            applyGoogleError();
+          });
       }
 
       var forgotButton = $("auth-forgot");
@@ -2766,8 +2813,8 @@
         } else if (isReset) {
           payload.token = options.resetToken;
           payload.password = $("auth-pass").value || "";
-          if (payload.password.length < 6) {
-            showFeedback("Password must be at least 6 characters.", "error");
+          if (payload.password.length < 8) {
+            showFeedback("Password must be at least 8 characters.", "error");
             return;
           }
           if (payload.password !== $("auth-confirm").value) {

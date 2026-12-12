@@ -1,0 +1,22 @@
+# Files that must never be uploaded to Railway.
+# Railway CLI honors this file in addition to .gitignore.
+.env
+.env.*
+!.env.example
+
+# Local data and student uploads (the production volume supplies these).
+.data/
+backend/uploads/
+backend/uploads/**
+
+# Dependencies, build output and temporary files.
+node_modules/
+**/node_modules/
+dist/
+build/
+coverage/
+*.log
+
+# Nested / separate applications that are not part of this release.
+AspireX_AI_Interview_Integration/
+aspirex/

@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node backend/server.js",
     "dev": "node backend/server.js",
-    "test": "node --test backend/tests/interview.test.js backend/tests/production-server.test.js"
+    "test": "node --test backend/tests/interview.test.js backend/tests/production-server.test.js backend/tests/admin-config.test.js backend/tests/cors.test.js backend/tests/login-ui.test.js backend/tests/oauth-configured.test.js backend/tests/auth-security.test.js backend/tests/rate-limit.test.js backend/tests/forwarded-ip.test.js backend/tests/upload-security.test.js backend/tests/redaction.test.js backend/tests/session-config.test.js backend/tests/admin-access.test.js"
   },
   "keywords": [
     "education",

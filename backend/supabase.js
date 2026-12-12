@@ -1,5 +1,7 @@
 'use strict';
 
+const { redactSecrets } = require('./redaction');
+
 // =====================================================================
 // Supabase Auth bridge
 // ---------------------------------------------------------------------
@@ -42,6 +44,15 @@ function createStore(env) {
   // Test runs set this so they never touch the real cloud project.
   const disabled = String(source.ASPIREX_DISABLE_SUPABASE || '') === '1';
   const configured = !disabled && Boolean(url && adminKey);
+  const secretValues = [serviceKey, anonKey, adminKey, source.SUPABASE_SERVICE_ROLE_KEY, source.SUPABASE_ANON_KEY]
+    .filter(Boolean);
+
+  function safeText(value, fallback) {
+    return redactSecrets(String(value == null ? '' : value), {
+      secretValues,
+      maxLength: 800
+    }) || String(fallback || '');
+  }
 
   function isConfigured() {
     return configured;
@@ -88,7 +99,7 @@ function createStore(env) {
         configured: true,
         status: 0,
         reason: 'unreachable',
-        message: aborted ? 'Supabase request timed out.' : String((error && error.message) || error),
+        message: aborted ? 'Supabase request timed out.' : safeText(String((error && error.message) || error), 'Supabase request failed.'),
         data: null
       };
     } finally {
@@ -98,7 +109,7 @@ function createStore(env) {
 
   function errorMessage(data) {
     if (!data || typeof data !== 'object') return '';
-    return String(
+    return safeText(
       data.error_description ||
       data.msg ||
       data.message ||

@@ -265,7 +265,7 @@
             return '<tr><td>' + esc(u.originalName) + '</td><td><a href="' + esc(safeUrl(u.fileUrl)) + '" target="_blank" rel="noopener noreferrer">Open</a></td><td>' + esc(createdAt) + '</td></tr>';
           }).join('') + '</table>' : '<p style="color:#64748b">No uploads yet.</p>') + '</div>';
       } else if (tab === 'settings') {
-        main.innerHTML = '<div class="topbar"><h1>Admin Settings</h1></div><div class="card"><p>Initial development credentials are configured via <code>ADMIN_USERNAME</code> and <code>ADMIN_PASSWORD</code> in <code>aspirex-main/.env</code>. Change them before production deployment.</p></div>';
+        main.innerHTML = '<div class="topbar"><h1>Admin Settings</h1></div><div class="card"><p>Admin credentials are configured via <code>ADMIN_USERNAME</code> and <code>ADMIN_PASSWORD</code> in the repository root <code>.env</code>. When they are unset, admin login is disabled. Never use shared or default passwords.</p></div>';
       }
     } catch (ex) {
       if (String(ex.message).toLowerCase().includes('auth')) showLogin();

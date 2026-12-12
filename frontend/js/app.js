@@ -753,7 +753,7 @@
       '<a class="btn' + (isEnrolled ? " g" : "") + '" id="detail-enroll-btn" href="' + E(COURSE_ENROLLMENT_URL) + '" rel="noopener noreferrer" style="padding:14px 34px;font-size:1.05rem">' +
       (isEnrolled ? "Enrolled in Course ✓" : "Enroll in this Course 🚀") +
       '</a>' +
-      '<a class="btn lb" href="https://chat.whatsapp.com/DncgRApLn1UIwHssRMZnFK" target="_blank" rel="noopener noreferrer">' +
+      '<a class="btn lb" href="https://chat.whatsapp.com/FFlzXH51a6i01AUNIMcJ0C?s=sw&p=a&iam=2" target="_blank" rel="noopener noreferrer">' +
       '💬 Join Course WhatsApp Group' +
       '</a>' +
       '</div>' +
@@ -810,7 +810,7 @@
       '<div class="card comm">' +
       '<h4>Need Advice or Doubts?</h4>' +
       '<p style="font-size:0.9rem;margin:8px 0 14px">Speak directly with mentors and peers in our WhatsApp Community.</p>' +
-      '<a class="btn" href="https://chat.whatsapp.com/DncgRApLn1UIwHssRMZnFK" target="_blank" rel="noopener noreferrer" style="font-size:0.88rem;padding:8px 16px">' +
+      '<a class="btn" href="https://chat.whatsapp.com/FFlzXH51a6i01AUNIMcJ0C?s=sw&p=a&iam=2" target="_blank" rel="noopener noreferrer" style="font-size:0.88rem;padding:8px 16px">' +
       '💬 Join Community' +
       '</a>' +
       '</div>' +

@@ -6,10 +6,11 @@ var DATA = {};
 
 // ── External Links & Community ──────────────────────────
 DATA.CFG = {
-  ig: "https://www.instagram.com/mv2.aspirex?stkn=dHhubHIyNGh5cng0",
-  wa: "https://chat.whatsapp.com/DncgRApLn1UIwHssRMZnFK",
+  ig: "https://www.instagram.com/aspirexa.techie?avpt=MXFjczNrM2oyOXZ6bA==",
+  wa: "https://chat.whatsapp.com/FFlzXH51a6i01AUNIMcJ0C?s=sw&p=a&iam=2",
   tg: "https://t.me/",
   yt: "https://youtube.com/@mv2campuscatalyst?si=ViG4e5cm_4MEkhRu",
+  li: "https://www.linkedin.com/company/aspirexa/",
 };
 
 // ── Course Catalog with In-depth Details & Expandable Curriculum ──────────
